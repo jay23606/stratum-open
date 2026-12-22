@@ -374,7 +374,7 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
     # A file past the size limit isn't sent again until it changes, so the summary goes on naming it.
     rest = {p for p, f in by_path.items() if p not in read and p not in left and sendable(f, policy.ignored)}
     omitted = [p for p in dict.fromkeys(state.omitted + (packed.omitted if packed else [])) if p in rest]
-    omitted_more = min(state.omitted_more, len(rest) - len(omitted)) if incremental else 0
+    omitted_more = min(state.omitted_more, len(rest) - len(omitted)) if incremental or not reads else 0
     # A file not sent this time keeps its count; one whose call failed some other way, too.
     unread_tries = [counted.get(p, tries.get(p, 0)) for p in unread]
     stopped = [p for p, n in zip(unread, unread_tries) if n >= MAX_UNUSABLE_TRIES] if ctx.model is not None else []
@@ -445,7 +445,7 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
     # A run that reads only some of the files replaces it with something worse, never better (as
     # between the calls of one review); one that reads them all replaces it.
     kept = state if state.said_of == said_of else publish.State()
-    partial = incremental and any(f.path not in changed for f in sent)
+    partial = not reads or incremental and any(f.path not in changed for f in sent)
     if partial and state.lost:
         problems.append("An earlier review found more than this comment has room to keep, so some of what the model found is missing here."
                         + ("" if getattr(gh, "platform", "") == "GitLab" else " Comment `/stratum review` to have it look again."))

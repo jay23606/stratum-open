@@ -1196,10 +1196,15 @@ def test_a_long_list_of_files_past_the_size_limit_stays_within_its_room():
     pr.review()
     count = len(pr.state().omitted) + pr.state().omitted_more
     assert 250 < count < 300 and f"Not read by the model ({count} files past" in pr.gh.issue_comments(7)[-1]["body"]
-    for _ in range(2):
-        pr.review()
+    for model in (True, False, True):
+        context = pr.ctx()
+        context.model = context.model if model else None
+        review_pull(context, 7, full=not model)
         assert f"Not read by the model (about {count} files past" in pr.gh.issue_comments(7)[-1]["body"]
         assert 0 < len(json.dumps(pr.state().omitted)) <= runner.MAX_UNREAD_BYTES
+    pr.push(new_file("app/a.py", "x = 1"), "app/a.py")  # the others are gone
+    pr.review()
+    assert "past the review's size limit" not in pr.gh.issue_comments(7)[-1]["body"]
 
 
 def divisions(files, detail):
@@ -1241,11 +1246,18 @@ def test_the_summary_says_when_some_of_the_models_findings_had_no_room_until_all
         assert len(pr.review(*found)[0]) == len(found) and missing not in pr.gh.issue_comments(7)[-1]["body"]
         assert saved(pr)[0]["model"] < len(found)
         for n in range(3):  # CI finishes, then two pushes elsewhere
+            context = pr.ctx()
+            context.model = None  # a full review, but nobody reads anything
+            review_pull(context, 7, full=True)
             kept = len(pr.review()[0])
             assert kept < len(found) and missing + " Comment `/stratum review`" in pr.gh.issue_comments(7)[-1]["body"]
             pr.push(diff + new_file("z.txt", f"z{n}") + unsent("y.py"), "z.txt", "y.py")
             assert pr.review() and "Some of what an earlier review found there may be missing" in pr.gh.issue_comments(7)[-1]["body"]
             pr.push(diff + new_file("z.txt", f"z{n}{n}"), "z.txt", "y.py")
+        pr.push(diff + unsent("y.py"), "z.txt", "y.py")
+        for full in (True, False):  # it reads all the others again, but not this one
+            assert pr.review(full=full) and "Some of what an earlier review found there may be missing" in pr.gh.issue_comments(7)[-1]["body"]
+        pr.push(diff + new_file("z.txt", "z"), "z.txt", "y.py")
         assert len(pr.review(*found, full=True)[0]) == len(found) and missing not in pr.gh.issue_comments(7)[-1]["body"]
         pr.push(few := new_file("app/a00.py", "x = 1") + new_file("z.txt", "z"), *(f["file"] for f in found))
         pr.review(full=True)
