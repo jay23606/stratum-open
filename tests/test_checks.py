@@ -669,6 +669,12 @@ def test_pull_request_target_with_the_head_checked_out_is_critical():
     assert "workflow/pull-request-target" not in rules(findings)  # one finding for one problem
 
 
+@pytest.mark.parametrize("line, rule", [
+    ("on: pull_request_target", "workflow/pull-request-target"), ("permissions: write-all", "workflow/write-all")])
+def test_a_byte_order_mark_hides_nothing_on_the_first_line_of_a_workflow(line, rule):
+    assert rule in workflow_rules([line]) and rule in workflow_rules(["\ufeff" + line])
+
+
 @pytest.mark.parametrize("checkout", [
     "          ref: ${{ github.event.pull_request.head.ref }}",
     "          ref: ${{ github.head_ref }}",

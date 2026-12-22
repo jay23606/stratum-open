@@ -47,7 +47,8 @@ def check(files: list[FileDiff], contents: dict[str, str] | None = None) -> list
 
 
 def _check_file(file: FileDiff, contents: dict[str, str] | None, workflow: bool, added_lines: list[tuple[int, str]]) -> list[Finding]:
-    lines = view(file, contents)
+    # YAML allows a byte order mark at the start of a file, before `on:` or `permissions:`.
+    lines, added_lines = ([(number, text.removeprefix("\ufeff")) for number, text in some] for some in (view(file, contents), added_lines))
     added = {number for number, _ in added_lines}
     findings: list[Finding] = []
     scripts = _script_lines(lines)
