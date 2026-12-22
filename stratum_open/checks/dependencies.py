@@ -407,6 +407,10 @@ def scope(path: str) -> frozenset[str]:
 _GO_MAJOR = re.compile(r"[/.]v\d+$")
 
 
+# The sections where a line can take a package from git or a URL. In Cargo.toml `name = { git = ... }` is clear without one.
+_HIDDEN_SECTIONS = {"npm": ['"dependencies": {'], "pyproject": ["[tool.poetry.dependencies]", "[tool.uv.sources]"]}
+
+
 def _old_view(file: FileDiff, contents: dict[str, str] | None) -> list[tuple[int, str]]:
     """The file's old side as `view` gives the new one: all of it when its content now is known, by undoing the diff."""
     if (contents or {}).get(file.path) is None:
@@ -432,9 +436,13 @@ def find_new(files: list[FileDiff], contents: dict[str, str] | None = None) -> l
     remote: dict[str, set[str]] = {}  # the names that came from git or a URL before
     for file, kind in manifests:
         ecosystem = _ECOSYSTEM[kind]
-        before = [] if moved_in(file, scope) else [(number, _unescaped(text)) for number, text in _old_view(file, contents)]
+        # The section of a removed line can be hidden, so each is also read in those it could have been in.
+        before = [] if moved_in(file, scope) else [
+            _old_view(file, contents), *([(2, header), (3, text)] for text in file.removed() for header in _HIDDEN_SECTIONS.get(kind, ()))
+        ]
         remote.setdefault(ecosystem, set()).update(
-            normalise(name, ecosystem) for _, name, source, *_ in _SCANNERS[kind](before) if source in ("remote", "origin")
+            normalise(name, ecosystem) for lines in before for _, name, source, *_ in _SCANNERS[kind]([(number, _unescaped(text)) for number, text in lines])
+            if source in ("remote", "origin")
         )
         removed.setdefault(ecosystem, set()).update(
             normalise(name, ecosystem) for text in file.removed() for name in _loose_names(kind, _unescaped(text))

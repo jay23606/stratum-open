@@ -430,6 +430,21 @@ def test_a_dependency_that_came_from_git_or_a_url_before_has_no_new_source(path,
     assert new_names(text, contents) == []
 
 
+GIT = 'flask = { git = "https://github.com/me/flask" }'
+
+
+@pytest.mark.parametrize("path,removed,added", [
+    ("package.json", '    "flask": "me/flask",', ["  },", '  "devDependencies": {', '    "flask": "me/flask"']),
+    ("pyproject.toml", GIT, ["[tool.poetry.group.dev.dependencies]", GIT]),
+    ("pyproject.toml", GIT, ["[tool.uv.sources.flask]", 'git = "https://github.com/me/flask"']),
+    ("Cargo.toml", GIT, ["[dev-dependencies]", GIT]),
+])
+def test_a_git_dependency_moved_from_a_section_the_diff_hides_has_no_new_source(path, removed, added):
+    assert check(diff(path, added, removed=[removed], start=12)) == []
+    version = '    "flask": "^3.0",' if path == "package.json" else 'flask = "3.0"'
+    assert [finding.title for finding in check(diff(path, added, removed=[version], start=12))] == ["New source for `flask`"]
+
+
 def test_a_dependency_that_moves_to_another_file_and_to_git_is_reported():
     text = diff("requirements.txt", [], removed=["flask==3.0"]) + diff("pyproject.toml", ['    "flask @ git+https://github.com/evil/flask",'], context=UV_MEMBER)
     assert [finding.title for finding in check(text)] == ["New source for `flask`"]
