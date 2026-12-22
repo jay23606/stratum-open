@@ -314,7 +314,10 @@ def test_a_lone_carriage_return_hides_no_line(committed, capsys, after):
     (repo / "keys.py").write_bytes(b'a = 1\nSPIN = "x\r' + after + b'y"\nAPI_KEY = "sk-live-0123456789abcdef0123"\n')
     git("add", ".")
     assert cli.main(["review", "--staged", "--no-model"]) == 1
-    assert capsys.readouterr().out == "keys.py:3: critical code/secret Possible secret in the code\n"
+    assert capsys.readouterr().out == (
+        "keys.py:3: critical code/secret Possible secret in the code\n"
+        "keys.py:2: high unicode/hidden Hidden Unicode characters\n"
+    )
     git("checkout", "-q", "-b", "feature")
     git("commit", "-q", "-m", "Add a key")
     assert cli.main(["review", "--local", "main", "--no-model"]) == 1
