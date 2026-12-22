@@ -281,7 +281,7 @@ _UNTRUSTED = re.compile(
     rf"(?<![\w.-]){_EVENT}(?:\.[\w-]+|\[[^\]]*\]|\.\*)*?"
     r"\.(?:title|body|message|name|label|ref|email|head_ref|page_name|head_branch|display_title|default_branch)(?![\w.-])"
     r"|\bgithub\.head_ref\b"
-    rf"|\btoJSON\(\s*(?:github(?:\.event)?|{_EVENT}(?:\.(?:head|author|committer|\*)|\[[^][]*\])*)\s*\)", re.IGNORECASE
+    rf"|\btoJSON\(\s*(?:github(?:\.event)?|{_EVENT}(?:\.(?:head(?:_commit|_repository)?|repo|author|committer|\*)|\[[^][]*\])*)\s*\)", re.IGNORECASE
 )
 _BASE_REPO = re.compile(r"\.(?:base|repository)\.", re.IGNORECASE)
 # A call that gives only true or false, whatever text it looks at. Strings are matched to step over one that spells such a call.

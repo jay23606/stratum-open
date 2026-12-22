@@ -939,6 +939,8 @@ def test_untrusted_text_beside_a_call_that_gives_true_or_false_is_script_injecti
     "tojson( github['event'] )",
     "toJSON(github)",
     "fromJSON(toJSON(github.event.commits[0].author)).name",
+    "toJSON(github.event.workflow_run.head_commit)",
+    "toJSON(github.event.pull_request.head.repo)",
     "contains(toJSON(github.event.issue), 'x') || github.head_ref",
 ])
 def test_untrusted_text_is_found_however_the_expression_is_written(expression):
@@ -953,6 +955,7 @@ def test_untrusted_text_is_found_however_the_expression_is_written(expression):
     "github.event.pull_request.Base['ref']",
     "toJSON(github.event.inputs)",
     "toJSON(github.event.pull_request.number)",
+    "toJSON(github.event.pull_request.base.repo)",
     "contains(toJSON(github.event.commits), '[skip ci]')",
 ])
 def test_trusted_text_is_left_alone_however_the_expression_is_written(expression):
