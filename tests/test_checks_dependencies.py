@@ -581,6 +581,13 @@ def test_only_the_dependencies_among_the_keys_on_one_line_count():
     assert new_names(diff("package.json", [line], new=True)) == [("npm", "e", 1, True)]
 
 
+def test_a_package_from_a_catalog_comes_from_the_registry():
+    context = ["{", '  "dependencies": {', '    "react": "catalog:",']
+    text = diff("package.json", ['    "acme-ui": "catalog:"', "  },", '  "devDependencies": {', '    "left": "catalog:legacy"'], context=context)
+    assert new_names(text) == [("npm", "acme-ui", 4, True), ("npm", "left", 7, True)] and pins(text) == []
+    assert new_names(diff("package.json", ['    "react": "catalog:"'], removed=['    "react": "^19.0.0"'], context=context[:2])) == []
+
+
 def test_a_package_json_version_bump_is_not_new():
     assert new_names(diff("package.json", ['    "express": "^4.20.0",'], removed=['    "express": "^4.19.2",'])) == []
 

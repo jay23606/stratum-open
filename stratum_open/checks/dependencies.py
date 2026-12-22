@@ -876,7 +876,7 @@ def _npm_entry(key: str, spec: str) -> tuple[str, str]:
         target = spec[4:]
         return (target.rsplit("@", 1)[0] if "@" in target.lstrip("@") else target), "registry"
     # npm reads a spec that starts with a dot, `~/` or `/` as a path.
-    if spec.startswith(("workspace:", "file:", "link:", "portal:", "catalog:", ".", "~/", "/")):
+    if spec.startswith(("workspace:", "file:", "link:", "portal:", ".", "~/", "/")):
         return key, "local"
     if re.match(r"^(?:git|git\+[a-z]+|github|gitlab|bitbucket|https?|jsr):|^[\w.-]+/[\w.-]+(?:#.*)?$", spec):
         return key, "remote"
