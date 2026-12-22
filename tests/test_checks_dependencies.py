@@ -12,7 +12,7 @@ from stratum_open.checks import dependencies, run_checks
 from stratum_open.checks.dependencies import Advisories, PackageInfo, PackageLookup, find_new, find_pinned, lookalike, normalise
 from stratum_open.checks.popular import ESTABLISHED, MISTAKEN
 from stratum_open.diff import parse_diff
-from stratum_open.findings import dedupe
+from stratum_open.findings import assign_fingerprints, dedupe
 from stratum_open.policy import Dependencies, Policy, parse_policy
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
@@ -1069,6 +1069,16 @@ def test_every_package_of_a_short_list_on_one_line_is_shown():
     assert [finding.title for finding in dedupe(check(text, lookup=lookup))] == [
         "`made-up-pkg` isn't on PyPI", "`reqeusts` looks like `requests`", "New dependency: `unknown-pkg`",
     ]
+
+
+@pytest.mark.parametrize("names", [
+    ["opentelemetry-exporter-otlp-proto-http", "opentelemetry-exporter-otlp-proto-grpc"], ["lodash.merge", "lodash-merge"],
+])
+def test_two_packages_with_nearly_the_same_name_on_one_line_are_both_shown(names):
+    text = diff("package.json", ['  "dependencies": {%s}' % ", ".join(f'"{name}": "1.0.0"' for name in names)], context=["{"])
+    findings = check(text)
+    assign_fingerprints(findings, parse_diff(text))
+    assert [finding.title for finding in dedupe(findings)] == [f"New dependency: `{name}`" for name in names]
 
 
 def test_a_dependency_from_git_gets_no_lookalike_check():

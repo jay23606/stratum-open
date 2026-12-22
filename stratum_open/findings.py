@@ -139,8 +139,12 @@ def _squeezed(code: str) -> str:
 
 def assign_fingerprints(findings: Iterable[Finding], files: list[FileDiff], contents: dict[str, str] | None = None) -> None:
     by_path = {file.path: file for file in files}
+    titles: dict[str, str] = {}
     for finding in findings:
         finding.fingerprint = fingerprint(finding, by_path, contents)
+        # `slug` makes one of `a.b` and `a-b`, and of two long names that start the same: still two packages on one line.
+        if finding.rule.startswith("deps/") and titles.setdefault(finding.fingerprint, finding.title) != finding.title:
+            finding.fingerprint = hashlib.sha1(f"{finding.fingerprint}|{finding.title}".encode(), usedforsecurity=False).hexdigest()[:12]
 
 
 def anchor_to_diff(findings: list[Finding], files: list[FileDiff]) -> list[Finding]:
