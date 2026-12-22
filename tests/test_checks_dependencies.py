@@ -342,14 +342,26 @@ def test_a_uv_source_table_or_dotted_key_that_isnt_local_leaves_the_package_repo
 
 @pytest.mark.parametrize("source", [
     ["[tool.uv.sources]", 'acme-core = { path = "../core", marker = "sys_platform == \'win32\'" }'],
-    ["[tool.uv.sources]", 'acme-core = { extra = "dev", path = "../core" }'],
-    ["[tool.uv.sources]", "acme-core = [", '    { path = "../core", group = "dev" },', "]"],
-    ["[tool.uv.sources]", 'acme-core.path = "../core"', 'acme-core.extra = "dev"'],
+    ["[tool.uv.sources]", "acme-core = [", '    { path = "../core", "marker" = "sys_platform == \'win32\'" },', "]"],
+    ["[tool.uv.sources]", 'acme-core.path = "../core"', "acme-core.marker = \"sys_platform == 'win32'\""],
     ["[tool.uv.sources.acme-core]", 'path = "../core"', "marker = \"sys_platform == 'win32'\""],
 ])
 def test_a_uv_path_for_some_installs_only_leaves_the_package_to_the_registry_in_the_others(source):
     _, text = uv_member(source)
     assert new_names(text) == [("pypi", "acme-core", 6, True)]
+
+
+@pytest.mark.parametrize("lists,source", [
+    ("[project.optional-dependencies]", ['acme-core = { extra = "dev", path = "../core" }']),
+    ("[dependency-groups]", ["acme-core = [", '    { path = "../core", group = "dev" },', "]"]),
+    ("[project.optional-dependencies]", ['acme-core.path = "../core"', 'acme-core.extra = "dev"']),
+])
+def test_a_uv_path_for_one_extra_or_group_is_local_unless_the_package_is_listed_elsewhere_too(lists, source):
+    # uv refuses such a source when that extra or group doesn't list the package. An install without it takes any other from the registry.
+    lines = ["[project]", 'dependencies = ["fastapi"]', lists, 'dev = ["acme-core"]', "[tool.uv.sources]", *source]
+    assert new_names(diff("pyproject.toml", lines, new=True)) == [("pypi", "fastapi", 2, True)]
+    lines[1] = 'dependencies = ["acme-core"]'
+    assert new_names(diff("pyproject.toml", lines, new=True)) == [("pypi", "acme-core", 2, True)]
 
 
 def test_a_uv_list_of_sources_written_as_an_array_of_tables_leaves_the_package_reported():

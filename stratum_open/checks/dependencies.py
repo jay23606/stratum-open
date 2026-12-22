@@ -8,10 +8,11 @@ from git or a URL does, on the line that says so.
 
 Packages from a local path or a workspace aren't third-party and aren't
 reported; that includes a `file:` URL, a package `[tool.uv.sources]` takes
-from the workspace or a path in every install (not one with a `marker`, an
-`extra` or a `group`), and a pyproject.toml requirement that names the project
-itself (to pull in its own extras), except in `[build-system] requires`. Ones
-from git, a URL or JSR are reported, but get no registry or look-alike checks.
+from the workspace or a path in every install (not one with a `marker`, or
+with an `extra` or a `group` when the package is listed elsewhere too), and a
+pyproject.toml requirement that names the project itself (to pull in its own
+extras), except in `[build-system] requires`. Ones from git, a URL or JSR are
+reported, but get no registry or look-alike checks.
 Go's `// indirect` requirements are left out: they come with another module.
 
 Manifests are read line by line, so a line's section is known only when the
@@ -57,6 +58,7 @@ name, the ecosystem and the version.
 from __future__ import annotations
 
 import re
+from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -729,7 +731,9 @@ def _scan_pyproject(lines: list[tuple[int, str]]) -> list[Entry]:
     # pulls in its own extras; pip and uv don't download it. Build requirements are the
     # exception to that: they're installed from the index, even the project's
     # own name, into an isolated build environment.
-    sources = {name: _inline_source(own) for name, own in uv.items()}
+    # A source for an `extra` or a `group` has to be of one that lists the package. Only another list can leave it to the registry.
+    listed = Counter(normalise(name, "pypi") for _, name, *_ in entries)
+    sources = {name: _inline_source(own, "marker|extra|group" if listed[name] > 1 else "marker") for name, own in uv.items()}
     for index, (number, name, source, *version) in enumerate(entries):
         key = normalise(name, "pypi")
         if source != "registry":
@@ -755,16 +759,16 @@ def _strings_as_requirements(number: int, text: str, strict: bool) -> list[Entry
     return found
 
 
-def _inline_source(own: list[tuple[int, str]]) -> str:
+def _inline_source(own: list[tuple[int, str]], limits: str = "marker") -> str:
     """Where a Poetry or uv entry comes from, by the keys of its inline
     table, whose lines are `own`. Both take a list of them, one per marker:
-    that's from the registry if any of them is. So is one that uv takes only
-    for a marker, an extra or a group, since other installs go to the
-    registry. Only whole keys of the table itself count, not one like
+    that's from the registry if any of them is. So is one with a key among
+    `limits`, which uv takes in some installs only, since the others go to
+    the registry. Only whole keys of the table itself count, not one like
     `x-path`, `x.path` or `x = { path = "y" }`."""
     # A table is read up to the first one inside it: no key that a package can have holds one.
     sources = {
-        "registry" if re.search(r"(?:^|[,\n])[ \t]*(?:marker|extra|group)\s*=", item)
+        "registry" if re.search(rf"(?:^|[,\n])[ \t]*(?:{limits})\s*=", item)
         else "local" if re.search(r"(?:^|[,\n])[ \t]*(?:path|workspace)\s*=", item)
         else "remote" if re.search(r"(?:^|[,\n])[ \t]*(?:git|url)\s*=", item) else "registry"
         for item in re.findall(r"(?:^|[\[,])\s*\{([^{}]*)", _bare("\n".join(text for _, text in own)))
