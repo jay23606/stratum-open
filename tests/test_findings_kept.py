@@ -687,8 +687,9 @@ def test_a_models_comment_stays_open_while_nothing_says_its_finding_is_gone():
         data = json.loads(base64.b64decode(publish._STATE.search(body["body"])[1]))
         change(pr, data)
         body["body"] = publish._STATE.sub(f"<!-- stratum:state {base64.b64encode(json.dumps(data).encode()).decode()} -->", body["body"])
-        pr.push(code + new_file("z.txt", "zz"), "z.txt")
-        pr.review()
+        for n in range(3):
+            pr.push(code + new_file("z.txt", f"z{n}"), "z.txt")
+            pr.review()
         return pr.threads() == OPEN[:1]
 
     def lost(pr, data, **fields):
@@ -700,7 +701,8 @@ def test_a_models_comment_stays_open_while_nothing_says_its_finding_is_gone():
     assert open_after(lambda pr, data: lost(pr, data, lost=True))  # it had no room
     assert open_after(lambda pr, data: lost(pr, data, lost=None, cut=True))  # an older release's, and v0.3.0's
     assert open_after(lambda pr, data: lost(pr, data, lost=None, cut=None))
-    assert not open_after(lambda pr, data: lost(pr, data, lost=None, cut=False))
+    assert open_after(lambda pr, data: lost(pr, data, lost=None, cut=False))  # the release that reset it on the next review
+    assert not open_after(lambda pr, data: lost(pr, data, lost=False))
 
 
 def test_a_models_comment_stays_open_while_its_file_is_unread():

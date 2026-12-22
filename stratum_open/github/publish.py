@@ -158,7 +158,7 @@ class State:
                 base=str(data.get("base") or ""),
                 findings=[f for f in data.get("findings", []) if isinstance(f, dict)],
                 cut=bool(data.get("cut", True)),
-                lost=data["lost"] if isinstance(data.get("lost"), bool) else None if data.get("cut", True) else False,
+                lost=data["lost"] if isinstance(data.get("lost"), bool) else None,
                 said_of=str(data.get("said_of") or ""),
                 model_summary=str(data.get("model_summary") or ""),
                 matches_description=str(data.get("matches_description") or ""),
