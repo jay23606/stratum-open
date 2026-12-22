@@ -17,14 +17,15 @@ test fails when a stored field isn't listed here.
 **The Action keeps its memory on GitHub.** Stratum's summary comment on each PR
 carries the commit it reviewed, the PR's base branch, and a hidden copy of
 the last review's findings (title, detail, file, lines, the code they're on,
-and whether there was room for all of them, the model's included), of what the model said about the
-PR as a whole
+and whether there was room for all of them, and for all of the model's), of
+what the model said about the PR as a whole
 (its summary, whether the change matches its description, and if not, why, with
 a hash of the title, description and diff it said it about),
-of what a maintainer ignored, of the paths of any files the model hasn't
+of what a maintainer ignored, of the paths of the files past the review's size
+limit (as many as fit, and how many more there are), which the summary goes on
+naming, and of the paths of any files the model hasn't
 read yet, each with how many reviews of the commit got no usable answer for
-it, and of the paths of those past the review's size limit (as many as fit, and
-how many more there are), which the summary goes on naming. That's how the next push reviews only what changed, plus those files (or
+it. That's how the next push reviews only what changed, plus those files (or
 everything, once the base branch is another one), how
 sorting an unchanged PR again keeps the model's verdict, how an edited title or
 description has the model read the PR again (when no file is due to be read
@@ -35,8 +36,10 @@ check run's ID and the fingerprints of the comments the checks posted first,
 so the full review can complete them; the full review removes it. It's the same text the PR's comments
 already show, plus any finding left out because another covers the same lines,
 with whether it was shown before that (it's shown again if the other one is
-fixed, ignored or muted first), and any that was ignored (so it stays ignored
-when its file moves). It's deleted with the comment, and Stratum only reads it from a
+fixed, ignored or muted first), any that was ignored (so it stays ignored
+when its file moves), and any of the model's that is muted or that your policy
+doesn't show (so it's back once it's unmuted, or the policy shows it). It's
+deleted with the comment, and Stratum only reads it from a
 comment it wrote itself. With `review.learn_from_history` on, each review also
 reads the repo's latest comments, and the 👍/👎 and access of the people who
 reacted to Stratum's, from GitHub; it keeps none of it. With `ollama-model` set, GitHub's Actions cache also

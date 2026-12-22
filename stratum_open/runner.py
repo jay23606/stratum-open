@@ -494,11 +494,12 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
     current = {f.fingerprint for f in findings}
     saved = [publish.state_finding(f, snippet_of(f, files)) for f in findings if f.source == "model" or f.rule in LOOKUP_RULES]
     # One left out for another is saved too: the other may be fixed, ignored or muted while this one's code is still
-    # there, and nobody is asked again. Not one that only says what was ignored in other words. An ignored one is
-    # saved for its path, so that it stays ignored when its file moves.
+    # there, and nobody is asked again. So is one that's muted, or that the policy doesn't show, since either can be
+    # undone. Not one that only says what was ignored in other words. An ignored one is saved for its path, so that it
+    # stays ignored when its file moves.
     before, ignored_here = reported(state.findings), [f for f in engine.found if f.fingerprint in ignored]
-    covered = {f.fingerprint: f for f in engine.found if f.fingerprint not in current and (f.fingerprint in ignored or (
-        f.source == "model" or f.rule in LOOKUP_RULES) and settle([*ignored_here, f], ignored, ignored_rules, before)[0])}
+    covered = {f.fingerprint: f for f in engine.found + engine.excluded if f.fingerprint not in current and (f.fingerprint in ignored or (
+        f.source == "model" or f.rule in LOOKUP_RULES) and settle([*ignored_here, f], ignored, state.ignored_rules, before)[0])}
     saved += [{**publish.state_finding(f, snippet_of(f, files)), "covered": True, "reported": fp in before} for fp, f in covered.items()]
     # The other checks' are needed only if the next review isn't sent their file's diff, so they're the first to go when there's no room.
     others = [f for f in findings if f.source == "check" and f.rule not in LOOKUP_RULES]

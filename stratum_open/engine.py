@@ -43,7 +43,7 @@ PATH_RULES = ("paths/always-human", "agents/instructions", "heuristic/auth-path"
 class EngineResult:
     findings: list[Finding]
     gone: dict[str, str]  # fingerprint -> why a finding from the last review is no longer reported, or why one found now isn't
-    excluded: list[Finding]  # findings dropped by exclude_fingerprints / exclude_rules
+    excluded: list[Finding]  # findings dropped by exclude_fingerprints / exclude_rules, or from `previous` as the policy no longer shows them
     review: ReviewResult | None  # the model's part; None when it didn't run
     policy: Policy  # the policy as applied, profile defaults included
     profile: str
@@ -168,7 +168,8 @@ def analyze(
     reviewed_now |= set(large.reviewed) if large else set()
     reviewed_now -= unread
     carried, gone = carry(previous or [], files, {f.fingerprint for f in found if f.rule not in exclude_rules}, reviewed_now)
-    for finding in [f for f in carried if f.source == "model" and not shown(f, policy)]:  # the policy's bar may have risen since
+    below = [f for f in carried if f.source == "model" and not shown(f, policy)]  # the policy's bar may have risen since
+    for finding in below:
         carried.remove(finding)
         if severity_rank(finding.severity) < severity_rank(policy.review.min_severity):
             gone[finding.fingerprint] = f"Hidden: this project shows the model's findings from {policy.review.min_severity} severity up."
@@ -194,7 +195,7 @@ def analyze(
                 and not any(unreadable(f, policy) for f in files))
     total = score(kept, bonus) if score is not None else max(0, min(100, risk_score(kept) + bonus))
     verdict = conclusion(kept, total, complete) if conclusion is not None else default_conclusion(kept, complete, policy, total)
-    return EngineResult(kept, gone, excluded, result, policy, profile, profile_why, total, verdict, complete, large=large,
+    return EngineResult(kept, gone, excluded + below, result, policy, profile, profile_why, total, verdict, complete, large=large,
                         unread=unread, model_settings=model_settings, check_notes=check_notes, found=found, unanswered=unanswered)
 
 

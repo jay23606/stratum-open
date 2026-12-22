@@ -645,6 +645,51 @@ def test_every_rule_that_takes_an_answer_is_one_that_outlasts_an_outage():
     assert rules - {"deps/new", "deps/lookalike"} == {*dependencies.REGISTRY_RULES, *dependencies.OSV_RULES}
 
 
+# ── a finding that's hidden for a while ──────────────────────────────────
+
+
+@pytest.mark.parametrize("how, reason", [
+    ("mute", "Muted in this repository."),
+    ("min_severity: high", "Hidden: this project shows the model's findings from high severity up."),
+    ("quiet: true", "Hidden: this project's reviews leave out comments like this one, which don't name a defect."),
+])
+def test_a_finding_that_was_hidden_is_back_once_nothing_hides_it(tmp_path, how, reason):
+    title, category = ("Unclear name for the total", "bug") if how == "quiet: true" else ("Division by zero", "bug")
+    found = said(TOTAL[4], title, "medium", category)
+    code, storage = new_file("app/a.py", *TOTAL), SQLiteStorage(str(tmp_path / "s.db"))
+    pr = PR(code + new_file("z.txt", "z"), storage=storage, feedback=True)
+    first, policy = pr.review(found), pr.context["policy"]
+    [rule] = first[0]
+
+    def hide(hidden):
+        if how == "mute":
+            (storage.mute if hidden else storage.unmute)("acme/widget", rule, *["erin"] * hidden)
+        else:
+            pr.context["policy"] = parse_policy(f"triage:\n  enabled: true\nreview:\n  {how}\n") if hidden else policy
+
+    hide(True)
+    for n in range(2):
+        assert pr.review()[0] == [] and pr.threads() == [(title, reason)]
+        pr.push(code + new_file("z.txt", f"z{n}"), "z.txt")
+    hide(False)
+    assert pr.review() == pr.review() == first and pr.threads() == [(title, reason), (title, "")]
+    hide(True)
+    pr.review()
+    pr.push(new_file("app/a.py", *TOTAL[:4]), "app/a.py", "z.txt")
+    pr.review()
+    hide(False)
+    assert pr.review()[0] == []  # its code is gone by now
+
+
+def test_a_finding_first_found_while_its_rule_was_muted_shows_after_the_unmute(tmp_path):
+    storage = SQLiteStorage(str(tmp_path / "s.db"))
+    pr = PR(new_file("app/a.py", *TOTAL), storage=storage, feedback=True)
+    storage.mute("acme/widget", "model:division-by-zero", "erin")
+    assert pr.review(DIVISION) == ([], READY, "success") and pr.threads() == []
+    storage.unmute("acme/widget", "model:division-by-zero")
+    assert pr.review()[0] == ["model:division-by-zero"] and pr.threads() == OPEN[:1]
+
+
 # ── a file that moves ────────────────────────────────────────────────────
 
 

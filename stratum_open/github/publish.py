@@ -110,8 +110,8 @@ class State:
     reviewed: str = ""
     base: str = ""  # the base branch of the diff read up to `head`; "" in an older release's state
     # The model's findings, and the checks' that take a registry's or OSV's answer, with "snippet". Then, with "covered", those
-    # left out for another on the same lines, or ignored, and whether they were on the PR before that ("reported"). Last, the
-    # other checks'.
+    # left out for another on the same lines, or as ignored, muted or not shown by the policy, and whether they were on the PR
+    # before that ("reported"). Last, the other checks'.
     findings: list[dict[str, Any]] = field(default_factory=list)
     cut: bool = False  # `findings` isn't all of them: there was no room, or an older release, which saved fewer, wrote it
     # Some that the model found, and that were shown, have had no room since it last read every file. None: an older
