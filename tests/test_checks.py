@@ -465,7 +465,7 @@ def test_a_lone_carriage_return_skips_the_parse():
     line numbers would land a string's end on the eval after it."""
     text = 'y = 1\rx = """a\nprose\n"""\neval(x)\n'
     lines = text.split("\n")[:-1]
-    assert found_in(diff("app.py", lines, new=True), contents={"app.py": text}) == [("code/eval", 4)]
+    assert found_in(diff("app.py", lines, new=True), contents={"app.py": text}) == [("code/eval", 4), ("unicode/hidden", 1)]
 
 
 @pytest.mark.parametrize("coding,flagged", [
@@ -1329,6 +1329,22 @@ def test_bidi_controls_are_named():
 def test_zero_width_characters_in_code_are_found():
     assert "unicode/hidden" in rules(run(diff("src/a.py", ["acc\u200bess = True"])))
     assert "unicode/hidden" in rules(run(diff("src/a.py", ["x = 1\u2060"])))
+
+
+@pytest.mark.parametrize("path, line, name", [
+    ("src/a.py", "# See the docs.\r    exec(p)", "U+000D CARRIAGE RETURN"),
+    ("src/a.js", "// See the docs.\r  eval(p);", "U+000D CARRIAGE RETURN"),
+    ("src/a.js", "// See the docs.\u2028  eval(p);", "U+2028 LINE SEPARATOR"),
+    ("src/a.js", "// See the docs.\u2029  eval(p);", "U+2029 PARAGRAPH SEPARATOR"),
+    (WORKFLOW, "# See the docs.\x85on: pull_request_target", "U+0085 NEXT LINE"),
+])
+def test_a_line_end_that_only_the_language_sees_is_named(path, line, name):
+    finding = only(run(diff(path, ["x", line, "y"])), "unicode/hidden")
+    assert finding.severity == "high" and finding.line_start == 2 and name in finding.detail
+
+
+def test_windows_line_endings_are_fine():
+    assert "unicode/hidden" not in rules(run(diff("src/a.py", ["x = 1\r", "y = 2\r"])))
 
 
 def test_tag_characters_are_counted():

@@ -73,6 +73,9 @@ def instruction_file(path: str) -> bool:
 # ── invisible characters ─────────────────────────────────────────────────
 
 _BIDI = set(range(0x202A, 0x202F)) | set(range(0x2066, 0x206A))
+# Git and GitHub end a line only at "\n". Python also ends one at a carriage return, JavaScript there and at U+2028 and
+# U+2029, and C# and YAML at U+0085 too, so what looks like the rest of a comment can be code that runs.
+_LINE_ENDS = {0x0D: "CARRIAGE RETURN", 0x85: "NEXT LINE", 0x2028: "LINE SEPARATOR", 0x2029: "PARAGRAPH SEPARATOR"}
 _ZERO_WIDTH = {0x200B, 0x200C, 0x200D}
 _WORD_JOINER = 0x2060
 _BOM = 0xFEFF
@@ -120,7 +123,7 @@ def hidden_characters(text: str, first_line: bool = False) -> list[str]:
         if code == _BOM:
             if not (first_line and index == 0):
                 found.append(char)
-        elif code in _BIDI or code == _WORD_JOINER or code in _TAGS:
+        elif code in _BIDI or code in _LINE_ENDS or code == _WORD_JOINER or code in _TAGS:
             found.append(char)
         elif code in _ZERO_WIDTH:
             before = text[index - 1] if index else " "
@@ -134,7 +137,7 @@ def _describe(found: list[str]) -> str:
     tags = sum(1 for char in found if ord(char) in _TAGS)
     names = []
     for char in dict.fromkeys(char for char in found if ord(char) not in _TAGS):
-        names.append(f"U+{ord(char):04X} {unicodedata.name(char, '')}".strip())
+        names.append(f"U+{ord(char):04X} {_LINE_ENDS.get(ord(char)) or unicodedata.name(char, '')}".strip())
     if tags:
         names.append(f"{count(tags, 'Unicode tag character')} (U+E0000–U+E007F), which can spell out hidden text")
     return ", ".join(names)
