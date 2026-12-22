@@ -64,7 +64,12 @@ job running at that moment writes is deleted when it ends.
 
 When a repo is renamed or moved to another owner, and the App is installed on
 it there, the next daily purge moves its rows to the new name and deletes the
-clone under the old one.
+clone under the old one. An uninstall before that purge doesn't find them, and
+one while the server is down isn't seen at all. Then the clone and the rows stay
+with no time limit, except the job log's 14 days, until you run
+`stratum-open data delete --repo owner/name --all` with the name they're under
+and delete that repo's folder in `STRATUM_WORKDIR`. That leaves one
+`vote_resets` row, with the repo's name and the time.
 
 ## Stored fields
 
