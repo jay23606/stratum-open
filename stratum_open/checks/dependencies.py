@@ -5,7 +5,8 @@ no removed line of any manifest of the same ecosystem nor on another line of
 the same file. So bumping a version, or moving a package between sections or
 files, doesn't count. Packages from a local path or a workspace aren't
 third-party and aren't reported; that includes a `file:` URL, a package
-`[tool.uv.sources]` takes from the workspace or a path, and a pyproject.toml
+`[tool.uv.sources]` takes from the workspace or a path in every install (not
+one with a `marker`, an `extra` or a `group`), and a pyproject.toml
 requirement that names the project itself (to pull in its own extras),
 except in `[build-system] requires`. Ones from git, a URL or JSR are reported,
 but get no registry or look-alike checks. Go's `// indirect` requirements
@@ -607,17 +608,15 @@ _POETRY_PACKAGE = re.compile(r"tool\.poetry\.(?:dependencies|dev-dependencies|gr
 def _scan_pyproject(lines: list[tuple[int, str]]) -> list[Entry]:
     entries = []
     build: set[int] = set()  # indexes in entries of `[build-system] requires` items
-    sources: dict[str, str] = {}  # where [tool.uv.sources], which may come after the dependency, takes a package from
-    listed: set[str] = set()  # names with a [[tool.uv.sources.name]] list of sources
+    uv: dict[str, list[str]] = {}  # each package in [tool.uv.sources], which may come after the dependency, and its lines there
     project: str | None = None
-    package = ""  # the name in [tool.uv.sources.name], worked out once and not on each line under it, as it can be very long
     poetry: dict[int, list[str]] = {}  # index in entries of each Poetry package, and its lines: where it comes from may be on a later one
     own: list[str] | None = None  # those of the package being read
-    subtable = False  # whether the table being read is one package's, worked out once like `package`
+    subtable = False  # whether the table being read is one Poetry package's, worked out once, as its name can be very long
     path, lists = "", False  # the last key after its table's name, and whether its value lists dependencies
     for number, text, table, array, key, value in _toml_lines(lines, _PYPROJECT_INLINE):
         if array is not None:
-            if own is not None and table:
+            if own is not None and table is not None:
                 own.append(text)
             # Inside a multi-line array: its items, if it's one of dependencies.
             # When even the array's key is hidden, only clear requirements count.
@@ -630,15 +629,11 @@ def _scan_pyproject(lines: list[tuple[int, str]]) -> list[Entry]:
             continue
         if key is None:
             if table and _TABLE.match(text):
-                package = normalise(table.removeprefix("tool.uv.sources.").replace(_DOT, "."), "pypi") if table.startswith("tool.uv.sources.") else ""
                 own, named = None, _POETRY_PACKAGE.fullmatch(table)
                 subtable = named is not None
                 if named and named.group(1).lower() != "python":
                     own = poetry[len(entries)] = ["{"]  # its lines are the keys of an inline table
                     entries.append((number, named.group(1).replace(_DOT, "."), "registry", number, text))
-            if table and package and text.lstrip().startswith("[["):
-                # [[tool.uv.sources.name]] is a list of sources, one per marker: some may not be local.
-                listed.add(package)
             continue
         path = f"{table}.{key}" if table else key
         if not subtable:
@@ -663,8 +658,12 @@ def _scan_pyproject(lines: list[tuple[int, str]]) -> list[Entry]:
                 entries.append((number, named.group(1).replace(_DOT, "."), "registry", number, text))
         elif table == "project" and key == "name" and (quoted := _STRING.match(value.strip())):
             project = normalise(_quoted(quoted), "pypi")
-        elif uv := _uv_source(table, package, key.replace(_DOT, "."), value):
-            sources[uv[0]] = uv[1]
+        elif path.startswith("tool.uv.sources."):
+            name, _, field = path.removeprefix("tool.uv.sources.").partition(".")
+            if "." not in field:
+                # `name.path = ...`, or `path = ...` in [tool.uv.sources.name], is a key of the package's inline table.
+                own = uv.setdefault(normalise(name.replace(_DOT, "."), "pypi"), ["{"] if field else [])
+                own.append(f"{field} =" if field else value)
     for index, own in poetry.items():
         number, name, _, *version = entries[index]
         entries[index] = (number, name, _inline_source("\n".join(own)), *version)
@@ -674,8 +673,7 @@ def _scan_pyproject(lines: list[tuple[int, str]]) -> list[Entry]:
     # pulls in its own extras; pip and uv don't download it. Build requirements are the
     # exception to that: they're installed from the index, even the project's
     # own name, into an isolated build environment.
-    for name in listed:
-        sources.pop(name, None)
+    sources = {name: _inline_source("\n".join(own)) for name, own in uv.items()}
     for index, (number, name, source, *version) in enumerate(entries):
         key = normalise(name, "pypi")
         if source != "registry":
@@ -685,31 +683,6 @@ def _scan_pyproject(lines: list[tuple[int, str]]) -> list[Entry]:
         elif key == project and index not in build:
             entries[index] = (number, name, "local", *version)
     return entries
-
-
-def _uv_source(table: str | None, package: str, key: str, value: str) -> tuple[str, str] | None:
-    """The package a `[tool.uv.sources]` line takes from the workspace or a
-    path ("local") or from git or a URL ("remote"), and where it comes from,
-    in the usual spellings: `name = { workspace = true }`,
-    `name.workspace = true`, or `path = ...` under `[tool.uv.sources.name]`,
-    whose name is `package`.
-    An index is still the registry. A list of sources, one per marker, isn't
-    read: some may be the registry."""
-    if table == "tool.uv.sources":
-        if value.lstrip().startswith("{"):
-            source = _inline_source(value)
-            return (normalise(key, "pypi"), source) if source != "registry" else None
-        name, _, field = key.rpartition(".")
-        name = normalise(name, "pypi")
-    elif table:
-        name, field = package, key
-    else:
-        return None
-    if name and field in ("path", "workspace"):
-        return name, "local"
-    if name and field in ("git", "url"):
-        return name, "remote"
-    return None
 
 
 _EQUALS = re.compile(r"\s*=")
@@ -728,12 +701,15 @@ def _strings_as_requirements(number: int, text: str, strict: bool) -> list[Entry
 
 def _inline_source(value: str) -> str:
     """Where a Poetry or uv entry comes from, by the keys of its inline
-    table. Poetry takes a list of them, one per marker: that's from the
-    registry if any of them is. Only whole keys of the table itself count,
-    not one like `x-path`, `x.path` or `x = { path = "y" }`."""
+    table. Both take a list of them, one per marker: that's from the
+    registry if any of them is. So is one that uv takes only for a marker,
+    an extra or a group, since other installs go to the registry. Only whole
+    keys of the table itself count, not one like `x-path`, `x.path` or
+    `x = { path = "y" }`."""
     # A table is read up to the first one inside it: no key that a package can have holds one.
     sources = {
-        "local" if re.search(r"(?:^|[,\n])[ \t]*(?:path|workspace)\s*=", item)
+        "registry" if re.search(r"(?:^|[,\n])[ \t]*(?:marker|extra|group)\s*=", item)
+        else "local" if re.search(r"(?:^|[,\n])[ \t]*(?:path|workspace)\s*=", item)
         else "remote" if re.search(r"(?:^|[,\n])[ \t]*(?:git|url)\s*=", item) else "registry"
         for item in re.findall(r"(?:^|[\[,])\s*\{([^{}]*)", _bare(value))
     }

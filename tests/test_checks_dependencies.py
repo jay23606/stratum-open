@@ -301,6 +301,7 @@ def uv_member(source):
     ["[tool.uv.sources.acme-core]", 'path = "../core"'],
     ["[tool.uv.sources.acme-core]", "workspace = true"],
     ["[tool.uv.sources]", "Acme_Core = { workspace = true }"],
+    ["[tool.uv]", 'sources.acme-core = { path = "../marker", editable = true }  # marker = 1'],
 ])
 def test_a_package_uv_takes_from_the_workspace_or_a_path_is_not_reported_or_looked_up(source):
     # Internal packages usually aren't on PyPI, so a lookup would add deps/missing too.
@@ -336,6 +337,18 @@ def test_a_uv_source_that_isnt_local_leaves_the_package_reported(source):
 def test_a_uv_source_table_or_dotted_key_that_isnt_local_leaves_the_package_reported(source):
     _, text = uv_member(source)
     assert [name for _, name, _, _ in new_names(text)] == ["acme-core"]
+
+
+@pytest.mark.parametrize("source", [
+    ["[tool.uv.sources]", 'acme-core = { path = "../core", marker = "sys_platform == \'win32\'" }'],
+    ["[tool.uv.sources]", 'acme-core = { extra = "dev", path = "../core" }'],
+    ["[tool.uv.sources]", "acme-core = [", '    { path = "../core", group = "dev" },', "]"],
+    ["[tool.uv.sources]", 'acme-core.path = "../core"', 'acme-core.extra = "dev"'],
+    ["[tool.uv.sources.acme-core]", 'path = "../core"', "marker = \"sys_platform == 'win32'\""],
+])
+def test_a_uv_path_for_some_installs_only_leaves_the_package_to_the_registry_in_the_others(source):
+    _, text = uv_member(source)
+    assert new_names(text) == [("pypi", "acme-core", 6, True)]
 
 
 def test_a_uv_list_of_sources_written_as_an_array_of_tables_leaves_the_package_reported():
