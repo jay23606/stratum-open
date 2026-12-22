@@ -838,7 +838,8 @@ def test_what_a_person_ignored_or_resolved_stays_so_when_the_file_moves():
         elif how == "voted down":
             pr.gh.permissions["erin"] = "write"
             pr.gh.reactions_[pr.gh.threads[0]["comments"][0]["id"]] = [{"content": "-1", "user": {"login": "erin"}}]
-            pr.review()
+            pr.gh.review_comments_[0]["reactions"] = {"-1": 1}
+            assert pr.review()[0] == ["code/shell"]
         elif how == "resolved":
             for thread in pr.gh.threads:
                 thread["resolved"] = True
@@ -1183,8 +1184,9 @@ def test_the_summary_names_the_files_past_the_size_limit_until_they_are_read():
     code["app/m3.py"] = code["app/m3.py"].replace("total + 7", "total - 7")  # it's read now, and another leaves the PR
     del code["app/m2.py"]
     pr.push("".join(code.values()) + new_file("z.txt", "zz"), "app/m2.py", "app/m3.py")
-    pr.review()
-    assert named(pr) == ("1 file", ["app/m4.py"])
+    for retry in (False, True):  # until then it's one the next review reads
+        pr.review(retry=retry)
+        assert named(pr) == ("1 file", ["app/m4.py"]) and pr.state().unread == ["app/m3.py"] * (not retry)
     pr.push(code["app/m4.py"], "app/m0.py", "app/m1.py", "app/m3.py", "z.txt")
     pr.review(full=True)
     assert named(pr) == ("", [])
