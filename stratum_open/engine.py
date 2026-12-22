@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import traceback
 from dataclasses import dataclass, field, replace
+from os.path import commonprefix
 from typing import Any, Callable, Collection, Sequence
 
 from stratum_open import __version__
@@ -337,6 +338,48 @@ def carry(prior: list[dict], files: list[FileDiff], current: set[str], reviewed_
     return carried, gone
 
 
+def follow(prior: list[dict], files: list[FileDiff], changed: set[str] | None) -> dict[str, str]:
+    """Moves the prior findings of a file that left the diff to the file it is
+    now: the one git says it was renamed to, or a new one that has the code
+    (of those `changed` since the last review, when that's known), the one with
+    the most similar path if several do. Changes `prior` in place. A path is
+    part of a fingerprint, so this returns the new ones by the old ones."""
+    here = {f.path for f in files if f.status != "deleted"}
+    left = [data for data in prior if data.get("path") and data["path"] not in here]
+    if not left:
+        return {}
+    renamed = {f.old_path: f for f in files if f.old_path and not f.no_diff}
+    # With each file's text, to pass over at once those without the first line of the code: a PR can move thousands.
+    new = [(f, "\n".join(map(_norm, f.new_side().values()))) for f in files
+           if (f.status == "added" or f.old_path) and (changed is None or f.path in changed)]
+    saved, moved = {data.get("fingerprint") for data in prior}, {}
+    for data in left:
+        old = data["path"]
+        try:
+            finding = Finding.from_dict(data)
+        except (TypeError, ValueError):  # as in `carry`
+            continue
+        snippet = data.get("snippet") if isinstance(data.get("snippet"), str) else ""
+        start = _norm(snippet.strip().split("\n")[0])
+        options = [renamed[old]] if old in renamed else sorted(
+            (f for f, text in new if start and start in text),
+            key=lambda f: -len(commonprefix([f.path, old])) - len(commonprefix([f.path[::-1], old[::-1]])))
+        file, lines = next(((f, at) for f in options if (at := _where_now(finding, snippet, f))), (renamed.get(old), None))
+        if file is None:
+            continue
+        finding.path = file.path
+        if lines:
+            finding.line_start, finding.line_end = lines
+        if lines or finding.line_start is None:  # else its code has changed too, and `carry` closes it
+            fp = fingerprint(finding, {file.path: file})
+            if fp in saved:  # that file has the same finding: this one goes with its own file
+                continue
+            saved.add(fp)
+            moved[finding.fingerprint] = data["fingerprint"] = fp
+        data.update(path=finding.path, line_start=finding.line_start, line_end=finding.line_end)
+    return moved
+
+
 def _where_now(finding: Finding, snippet: str, file: FileDiff) -> tuple[int, int] | None:
     """The lines a saved finding's code is on now; None when it has changed."""
     lines = snippet.split("\n")
@@ -352,7 +395,7 @@ def _where_now(finding: Finding, snippet: str, file: FileDiff) -> tuple[int, int
             continue
         for end, _ in reversed(code[at:at + finding.line_end - finding.line_start + 1]):
             here = replace(finding, line_start=code[at][0], line_end=end)
-            if file.can_comment(here.line_start, end) and fingerprint(here, {file.path: file}) == finding.fingerprint:
+            if file.can_comment(here.line_start, end) and fingerprint(here, {finding.path: file}) == finding.fingerprint:
                 return here.line_start, end
     return None
 

@@ -110,7 +110,8 @@ class State:
     reviewed: str = ""
     base: str = ""  # the base branch of the diff read up to `head`; "" in an older release's state
     # The model's findings, and the checks' that take a registry's or OSV's answer, with "snippet". Then, with "covered", those
-    # left out for another on the same lines, and whether they were on the PR before that ("reported"). Last, the other checks'.
+    # left out for another on the same lines, or ignored, and whether they were on the PR before that ("reported"). Last, the
+    # other checks'.
     findings: list[dict[str, Any]] = field(default_factory=list)
     cut: bool = False  # `findings` isn't all of them: there was no room, or an older release, which saved fewer, wrote it
     # What the model said of the PR as a whole, as in `Summary`; "" when it hasn't answered. `said_of`: a hash
@@ -359,6 +360,23 @@ def _new_hint(body: str) -> str:
     has to stay as it was posted."""
     head, sub, tail = body.rpartition("<sub>")
     return head + sub + tail.replace(OLD_HINT, HINT, 1) if sub else body
+
+
+def move_threads(gh: GitHub, threads: list[dict], moved: dict[str, str], *, bot: str, log=lambda line: None) -> None:
+    """Give a comment whose finding moved with its file the finding's new
+    fingerprint (`engine.follow`), on GitHub and in `threads`, so it stays that
+    finding's comment, with its replies and votes."""
+    for thread in threads:
+        fp, root = thread_fingerprint(thread, bot), thread["comments"][0]
+        if fp not in moved:
+            continue
+        body = root["body"].replace(fp, moved[fp])  # in its marker, and in the hint that names it (`FINGERPRINT_HINT`)
+        try:
+            gh.edit_review_comment(root["id"], body)
+        except GitHubError as exc:
+            log(f"couldn't move a finding's comment along with its file: {exc}")
+            continue
+        root["body"] = body
 
 
 def update_threads(gh: GitHub, number: int, threads: list[dict], gone: dict[str, str], *, bot: str,

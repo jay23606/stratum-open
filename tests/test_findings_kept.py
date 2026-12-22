@@ -17,6 +17,7 @@ from stratum_open.checks import PackageInfo, PackageLookup, bandit, dependencies
 from stratum_open.diff import WITHHELD, parse_diff
 from stratum_open.engine import PATH_RULES
 from stratum_open.github import commands, publish
+from stratum_open.github.api import GitHubError
 from stratum_open.gitlab.api import _git_diff
 from stratum_open.policy import parse_policy
 from stratum_open.runner import Context, post_early, review_pull
@@ -85,6 +86,15 @@ class PR:
         """Each thread's title, and the reason it was closed for ("" while it's open)."""
         shown = [t["comments"][0]["body"].split("\n") for t in self.gh.threads]
         return [(lines[0].strip("~").replace("**", "").replace("`", "").split(": ", 1)[1], lines[2].strip("*") if publish.RESOLVED_MARKER in lines else "") for lines in shown]
+
+
+def fail_once(gh, method):
+    """The next call of `method` fails, as when GitHub answers 502 to each try."""
+    def fail(*args, **kwargs):
+        delattr(gh, method)
+        raise GitHubError(502, "Server Error")
+
+    setattr(gh, method, fail)
 
 
 @pytest.fixture(autouse=True)
@@ -374,6 +384,7 @@ def asked(pr, internet, *down):
 
 OSV_ON = "dependencies:\n  known_vulnerabilities: true\n"
 FIXED = "Fixed: the check no longer finds this."
+CHANGED = "Resolved: the code this was about has changed."
 
 
 @pytest.mark.parametrize("line, rule, down, conclusion", [
@@ -612,6 +623,135 @@ def test_no_answer_about_one_dependency_doesnt_keep_the_thread_of_one_taken_out(
 def test_every_rule_that_takes_an_answer_is_one_that_outlasts_an_outage():
     rules = set(re.findall(r'"(deps/\w+)"', inspect.getsource(dependencies)))
     assert rules - {"deps/new", "deps/lookalike"} == {*dependencies.REGISTRY_RULES, *dependencies.OSV_RULES}
+
+
+# ── a file that moves ────────────────────────────────────────────────────
+
+
+DIVISION = said(TOTAL[4], "Division by zero", "critical")
+OPEN = [("Division by zero", ""), ("Command run through a shell", "")]
+
+
+def renamed(old, path, *lines):
+    """As git shows a file the default branch has under its old name."""
+    return new_file(path, *lines).replace("new file mode 100644\n--- /dev/null", f"similarity index 60%\nrename from {old}\nrename to {path}\n--- a/{old}")
+
+
+def ids(pr):
+    """The findings, and the open comments, by fingerprint."""
+    state = publish.State.decode(pr.gh.issue_comments(7)[-1]["body"])
+    return {f["fingerprint"] for f in state.findings if not f.get("covered")}, {publish.thread_fingerprint(t, BOT) for t in pr.gh.threads if publish.is_open(t, BOT)}
+
+
+@pytest.mark.parametrize("how", ["added", "renamed", "rewritten", "force-pushed", "before an ignore", "/stratum review"])
+def test_a_finding_and_its_comment_stay_when_the_file_moves(how):
+    code = [*TOTAL, *SHELL]
+    edited = new_file("app/a.py", *code).replace("new file mode 100644\n--- /dev/null", "--- a/app/a.py")
+    pr = PR(edited if how in ("renamed", "rewritten") else new_file("app/a.py", *code))
+    first = pr.review(DIVISION)
+    assert first == (["model:division-by-zero", "code/shell"], "triage: needs work", "failure") and pr.threads() == OPEN
+    after = {"renamed": renamed("app/a.py", "app/core/a.py", "import os", *code),
+             "rewritten": "diff --git a/app/a.py b/app/a.py\ndeleted file mode 100644\n--- a/app/a.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-x = 1\n"
+                          + new_file("app/core/a.py", *code)}.get(how, new_file("app/core/a.py", *code))
+    pr.push(after, "app/a.py", "app/core/a.py")
+    if how == "force-pushed":
+        pr.gh.compare.clear()
+    if how == "before an ignore":  # it draws the summary again, and no model is asked
+        pr.comment("/stratum ignore some/rule")
+    for _ in range(2):
+        assert pr.review(full=how == "/stratum review") == first and pr.threads() == OPEN
+        assert {f["path"] for f in publish.State.decode(pr.gh.issue_comments(7)[-1]["body"]).findings} == {"app/core/a.py"}
+        assert len(ids(pr)[0]) == 2 and ids(pr)[0] == ids(pr)[1]
+    assert pr.review({**DIVISION, "file": "app/core/a.py"}, full=True) == first and pr.threads() == OPEN  # the model says it again
+    pr.push(new_file("app/core/a.py", *TOTAL[:4], SHELL[0]), "app/core/a.py")
+    assert pr.review() == ([], READY, "success") and pr.threads() == [("Division by zero", CHANGED), ("Command run through a shell", FIXED)]
+
+
+def test_a_finding_whose_code_changed_as_its_file_moved_is_closed():
+    for diff in (renamed("app/a.py", "app/b.py", *TOTAL[:4]), new_file("app/b.py", *TOTAL[:4])):
+        pr = PR(new_file("app/a.py", *TOTAL))
+        pr.review(DIVISION)
+        pr.push(diff, "app/a.py", "app/b.py")
+        assert pr.review() == ([], READY, "success") and pr.threads()[0][1].startswith("Resolved: ")
+
+
+def test_a_finding_about_a_whole_file_moves_with_it():
+    pr = PR(new_file("app/a.py", "x = 1").replace("new file mode 100644\n--- /dev/null", "--- a/app/a.py"))
+    first = pr.review(said("", "Nothing closes the socket", "critical"))
+    pr.push(renamed("app/a.py", "app/b.py", "x = 1"), "app/a.py", "app/b.py")
+    assert pr.review(retry=False) == first  # no model reads it, as when it's down
+    assert publish.State.decode(pr.gh.issue_comments(7)[-1]["body"]).findings[0]["path"] == "app/b.py"
+
+
+def test_a_finding_on_long_code_moves_with_its_file():
+    lines = [f"    total_{n} = rate_{n} * {'x' * 60}" for n in range(6)]
+    pr = PR(new_file("app/a.py", "def f():", *lines))
+    first = pr.review(said("\n".join(lines), "Returns other people's rows", "critical", "security"))
+    pr.push(new_file("lib/b.py", "import os", "def f():", *lines), "app/a.py", "lib/b.py")
+    assert pr.review() == pr.review() == first and pr.threads() == [("Returns other people's rows", "")]
+
+
+def test_what_a_person_ignored_or_resolved_stays_so_when_the_file_moves():
+    for how in ("ignored", "ignored midway", "resolved", "voted down"):
+        pr = PR(new_file("app/a.py", *TOTAL, *SHELL), "review:\n  learn_from_history: true\n" if how == "voted down" else "")
+        pr.review(DIVISION)
+        if how == "ignored":
+            pr.comment("/stratum ignore", reply_to="Division by zero")
+            pr.comment("/stratum ignore", reply_to="Command run through a shell")
+        elif how == "voted down":
+            pr.gh.permissions["erin"] = "write"
+            pr.gh.reactions_[pr.gh.threads[0]["comments"][0]["id"]] = [{"content": "-1", "user": {"login": "erin"}}]
+            pr.review()
+        elif how == "resolved":
+            for thread in pr.gh.threads:
+                thread["resolved"] = True
+        before = pr.review()
+        threads = pr.threads()
+        pr.push(new_file("app/b.py", *TOTAL, *SHELL), "app/a.py", "app/b.py")
+        if how == "ignored midway":  # by a reply to the comment, which has the old fingerprint still
+            pr.ignore_midway(None, publish.thread_fingerprint(pr.gh.threads[0], BOT))
+            before, threads = (["code/shell"], "triage: needs work", "neutral"), [("Division by zero", "Ignored on this PR."), OPEN[1]]
+        for _ in range(3):
+            assert pr.review({**DIVISION, "file": "app/b.py"}, full=True) == before, how
+            assert pr.threads() == threads, how
+
+
+def test_a_moved_finding_goes_to_the_file_it_was_in():
+    # Two files with the same line move at once, and only one has a finding.
+    old, new = ["app/pay/total.py", "app/tax/total.py"], ["core/tax/total.py", "core/pay/total.py"]
+    pr = PR("".join(new_file(path, *TOTAL) for path in old))
+    pr.review({**DIVISION, "file": old[0]})
+    pr.push("".join(new_file(path, *TOTAL) for path in new), *old, *new)
+    assert pr.review()[0] == ["model:division-by-zero"]
+    assert publish.State.decode(pr.gh.issue_comments(7)[-1]["body"]).findings[0]["path"] == "core/pay/total.py"
+
+
+def test_a_finding_on_a_file_that_left_the_pr_doesnt_go_to_one_that_was_there():
+    other = new_file("app/b.py", *TOTAL)
+    pr = PR(new_file("app/a.py", *TOTAL) + other)
+    pr.review(DIVISION)
+    pr.push(other + new_file("c.txt", "c"), "app/a.py", "c.txt")
+    assert pr.review() == ([], READY, "success") and pr.threads() == [("Division by zero", "Resolved: this file is no longer changed by the PR.")]
+
+
+@pytest.mark.parametrize("before, after", [(["app/a.py", "app/b.py"], "app/b.py"), (["app/a.py", "app/b.py"], "app/c.py")])
+def test_two_files_that_become_one_leave_one_comment_open(before, after):
+    pr = PR("".join(new_file(path, *TOTAL) for path in before))
+    pr.review(*({**DIVISION, "file": path} for path in before))
+    assert pr.threads() == OPEN[:1] * 2
+    pr.push(new_file(after, *TOTAL))
+    pr.gh.compare.clear()  # a force-push
+    for _ in range(2):
+        assert pr.review()[0] == ["model:division-by-zero"] and pr.state().findings[0]["path"] == after
+        assert sorted(why for _, why in pr.threads()) == ["", "Resolved: this file is no longer changed by the PR."]
+
+
+def test_a_comment_that_couldnt_be_moved_with_its_file_is_posted_again():
+    pr = PR(new_file("app/a.py", *TOTAL))
+    pr.review(DIVISION)
+    pr.push(new_file("app/b.py", *TOTAL), "app/a.py", "app/b.py")
+    fail_once(pr.gh, "edit_review_comment")
+    assert pr.review()[0] == ["model:division-by-zero"] and ids(pr)[0] <= ids(pr)[1]
 
 
 # ── a file with no diff to read ──────────────────────────────────────────

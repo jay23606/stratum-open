@@ -8,6 +8,7 @@ import json
 
 import pytest
 from fakes import FakeGitHub, FakeModel
+from test_findings_kept import SHELL, new_file
 from test_runner import CLEAN, DIFF, DOWN, DOWN_REPLY, FIXED, NO, YES, model_answer, two_files
 
 from stratum_open import action
@@ -291,6 +292,18 @@ def test_the_end_state_matches_on_a_later_push_too():
     off, on = both_ways([model_answer(findings=[])], before=first_review)
     assert end_state(on) == end_state(off)
     assert "Dead code" in {f["title"] for f in publish.State.decode(end_state(on)["summary"]).findings}  # carried over, early post or not
+
+
+def test_the_end_state_matches_when_a_file_moved_and_nothing_is_posted_twice():
+    def first(gh):
+        gh.diff = new_file("app/a.py", *SHELL)
+        review_pull(context(gh, FakeModel(model_answer(findings=[]))), 7)
+        gh.move_head(7, "b" * 40, new_file("app/b.py", *SHELL))
+        gh.compare[HEAD, "b" * 40] = ["app/a.py", "app/b.py"]
+
+    off, on = both_ways([model_answer(findings=[])], before=first)
+    assert end_state(on) == end_state(off)
+    assert len(comments_posted(on)) == 1 and len(on.threads) == 1 and "1 on the changed lines below" in end_state(on)["summary"]
 
 
 def test_the_end_state_matches_with_quiet_on():

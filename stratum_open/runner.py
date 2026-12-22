@@ -21,7 +21,7 @@ from stratum_open.checks.common import BINARY_EXTENSIONS, extension
 from stratum_open.checks.dependencies import OSV_RULES, REGISTRY_RULES
 from stratum_open.checks.tools import Worktree
 from stratum_open.diff import FileDiff, parse_diff, sendable
-from stratum_open.engine import COVERED, EngineResult, analyze, default_conclusion, effective_policy, reported, settle, snippet_of  # noqa: F401  (effective_policy: re-exported)
+from stratum_open.engine import COVERED, EngineResult, analyze, default_conclusion, effective_policy, follow, reported, settle, snippet_of  # noqa: F401  (effective_policy: re-exported)
 from stratum_open.findings import Finding, placeable, rank, risk_score
 from stratum_open.github import feedback, publish
 from stratum_open.github.api import GitHub, GitHubError
@@ -263,6 +263,8 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
             compared = gh.compare_files(state.head, head)
             since = set(compared) & set(paths) if compared is not None else None
     changed = None if full else since
+    moved = follow(state.findings, files, since)
+    state.ignored = [moved.get(fp, fp) for fp in state.ignored]
     # `unread` records paths, not passes: a file read again goes through every
     # pass (per-file, lenses, chunked, verify, synthesis), even if one failed.
     # The tries count only on the commit they were made on, and `/stratum
@@ -297,7 +299,7 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
                 ctx.policy, lambda path: gh.file_text(path, ctx.default_branch, max_bytes=MAX_MOVED_BYTES), ctx.default_branch)
         except GitHubError as exc:
             problems.append(f"Couldn't read the project's instruction files ({exc.status}), so the model reviewed without them.")
-    ignored = set(state.ignored) | set(learned.fingerprints if learned else ())
+    ignored = set(state.ignored) | {moved.get(fp, fp) for fp in (learned.fingerprints if learned else ())}
     ignored_rules = set(state.ignored_rules) | set(muted) | set(learned.rules if learned else ())
     engine = analyze(
         title=pull.get("title") or "", description=pull.get("body") or "", files=files, policy=review_policy, model=ctx.model,
@@ -421,7 +423,7 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
     if post:
         latest, fresh = publish.current_state(gh.issue_comments(number), ctx.bot)
         if latest is not None:
-            added = [fp for fp in fresh.ignored if fp not in state.ignored]
+            added = [fp for fp in (moved.get(fp, fp) for fp in fresh.ignored) if fp not in state.ignored]
             added_rules = [rule for rule in fresh.ignored_rules if rule not in state.ignored_rules]
             state.ignored, state.ignored_rules = state.ignored + added, state.ignored_rules + added_rules
             if added or added_rules:
@@ -485,10 +487,11 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
     current = {f.fingerprint for f in findings}
     saved = [publish.state_finding(f, snippet_of(f, files)) for f in findings if f.source == "model" or f.rule in LOOKUP_RULES]
     # One left out for another is saved too: the other may be fixed, ignored or muted while this one's code is still
-    # there, and nobody is asked again. Not one that only says what was ignored in other words.
+    # there, and nobody is asked again. Not one that only says what was ignored in other words. An ignored one is
+    # saved for its path, so that it stays ignored when its file moves.
     before, ignored_here = reported(state.findings), [f for f in engine.found if f.fingerprint in ignored]
-    covered = {f.fingerprint: f for f in engine.found if (f.source == "model" or f.rule in LOOKUP_RULES) and f.fingerprint not in current
-               and settle([*ignored_here, f], ignored, ignored_rules, before)[0]}
+    covered = {f.fingerprint: f for f in engine.found if f.fingerprint not in current and (f.fingerprint in ignored or (
+        f.source == "model" or f.rule in LOOKUP_RULES) and settle([*ignored_here, f], ignored, ignored_rules, before)[0])}
     saved += [{**publish.state_finding(f, snippet_of(f, files)), "covered": True, "reported": fp in before} for fp, f in covered.items()]
     # The other checks' are needed only if the next review isn't sent their file's diff, so they're the first to go when there's no room.
     others = [f for f in findings if f.source == "check" and f.rule not in LOOKUP_RULES]
@@ -545,6 +548,7 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
         # The early post's threads are left out, so what's chosen below is what it would be without them.
         posted_early = _early_threads(threads, early, ctx.bot) if early else {}
         threads = [t for t in threads if not any(t is e for e in posted_early.values())]
+        publish.move_threads(gh, threads, moved, bot=ctx.bot, log=ctx.log)
         saved_before = {f.get("fingerprint") for f in state.findings}
         unsent_paths = {path for f in files if f.no_diff for path in (f.path, f.old_path)}
         for thread in threads:  # checks run on every push, so a check's finding that's gone is fixed
@@ -645,6 +649,8 @@ def post_early(ctx: Context, number: int) -> Outcome:
             and not any(f.path in state.unread and sendable(f, ctx.policy.ignored) for f in files)):
         return Outcome(number, "skipped", note="this commit has been reviewed")
     muted = sorted(ctx.storage.muted_rules(gh.repo)) if ctx.feedback else []
+    moved = follow(state.findings, files, None)
+    state.ignored = [moved.get(fp, fp) for fp in state.ignored]
     # What the full review will leave out, so nothing goes up here only to be taken down.
     learned = (feedback.learn(gh, ctx.bot, lookback=ctx.policy.review.learn_lookback, resets=ctx.storage.vote_resets(gh.repo))
                if ctx.policy.review.learn_from_history else None)
@@ -667,7 +673,9 @@ def post_early(ctx: Context, number: int) -> Outcome:
     posted: list[str] = []
     try:
         threads = gh.review_threads(number)
-        posted = publish.publish_inline(gh, number, head, placeable(findings, files), threads, bot=ctx.bot,
+        # The full review moves the comment a finding has where its file was.
+        fresh = [f for f in placeable(findings, files) if f.fingerprint not in moved.values()]
+        posted = publish.publish_inline(gh, number, head, fresh, threads, bot=ctx.bot,
                                         limit=policy.review.max_inline_comments, feedback=ctx.feedback or policy.review.learn_from_history,
                                         by_fingerprint=_by_fingerprint(ctx, pull))
     except GitHubError as exc:
