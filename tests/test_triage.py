@@ -2,6 +2,7 @@ from datetime import datetime, timezone
 
 import pytest
 
+from stratum_open.diff import parse_diff
 from stratum_open.findings import Finding
 from stratum_open.platform import CI
 from stratum_open.policy import parse_policy
@@ -89,6 +90,32 @@ def test_deleting_a_test_isnt_evidence():
     # One test deleted and another changed is a test change.
     kept = facts(paths=paths + ["tests/test_times.py"], deleted={"tests/test_dates.py"})
     assert "Changes tests." in triage(kept, [], POLICY).evidence
+
+
+def pay_diff(hunk):
+    return PRFacts.from_pull({"number": 1}, parse_diff(
+        "diff --git a/src/pay.py b/src/pay.py\n--- a/src/pay.py\n+++ b/src/pay.py\n@@ -1 +1 @@\n-RATE = 2\n+RATE = 3\n"
+        f"diff --git a/tests/test_pay.py b/tests/test_pay.py\n--- a/tests/test_pay.py\n+++ b/tests/test_pay.py\n{hunk}\n"))
+
+
+@pytest.mark.parametrize("hunk", [
+    "@@ -1,2 +0,0 @@\n-def test_rate():\n-    assert RATE == 2",  # emptied
+    "@@ -1,4 +1,2 @@\n def test_other():\n     assert True\n-def test_skips_zero():\n-    assert skip_zero(RATE) == 2",  # one test taken out
+])
+def test_only_taking_tests_out_of_a_file_isnt_evidence(hunk):
+    result = triage(pay_diff(hunk), [], POLICY)
+    assert result.key == "low_effort" and result.evidence == []
+    assert result.reasons[-1] == "Code changed, and tests were only deleted."
+
+
+@pytest.mark.parametrize("hunk", [
+    "@@ -1,2 +1,2 @@\n def test_rate():\n-    assert RATE == 2\n+    assert RATE == 3",
+    "@@ -1,4 +1,2 @@\n-import pytest\n-@pytest.mark.skip(reason='broken')\n def test_rate():\n     assert RATE == 3",  # switched back on
+    "@@ -1,3 +1,2 @@\n it 'rates' do\n-  skip 'a flaky assertion'\n   expect(RATE).to eq 3",
+    "@@ -1,3 +1,2 @@\n def test_rate():\n-    time.sleep(1)\n     assert RATE == 3",
+])
+def test_changing_a_test_without_deleting_one_is_evidence(hunk):
+    assert triage(pay_diff(hunk), [], POLICY).evidence == ["Changes tests."]
 
 
 def test_ready_can_ask_for_evidence():

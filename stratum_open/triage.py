@@ -43,6 +43,9 @@ _DOC_PATH = re.compile(r"(\.(md|rst|txt|adoc)$)|(^|/)docs?/|(^|/)((?-i:LICENSE|C
 # `<!--` or line in them.
 _HTML_COMMENT = re.compile(r"<!--.*?-->|(<!--.*)", re.DOTALL)
 _CHECKBOX = re.compile(r"^\s*+[-*]\s*\[[ xX]\].*$|^(\s+)", re.MULTILINE)
+# A line that checks something, in most languages' tests. A PR that only takes other lines out of a test file (a skip
+# marker, a sleep, an unused import) hasn't deleted a test.
+_ASSERTS = re.compile(r"assert(?!ion)|\bexpect\w*\s*[({.]|\braises\(|\.should\b|\bt\.(?:Error|Fatal)|\brequire\.\w+\(t\b", re.IGNORECASE)
 MIN_DESCRIPTION_CHARS = 40
 # GitHub holds an outside contributor's `pull_request` workflows until a maintainer approves them
 # (first-time contributors by default; every outside collaborator, if the repo says so).
@@ -66,7 +69,7 @@ class PRFacts:
     # None = the lookup failed, so it isn't known whether the PR links one: never read as "no linked issue".
     # One in another repository is text (`owner/repo#5`): its number alone names something else here.
     linked_issues: list[int | str] | None = field(default_factory=list)
-    deleted: set[str] = field(default_factory=set)  # of `paths`, the files the PR deletes
+    deleted: set[str] = field(default_factory=set)  # of `paths`, the files the PR deletes, or only takes lines out of, an assertion among them
 
     @property
     def unlinked(self) -> bool:
@@ -79,7 +82,8 @@ class PRFacts:
             number=pull["number"], title=pull.get("title") or "", body=pull.get("body") or "",
             author=(pull.get("user") or {}).get("login", ""), draft=bool(pull.get("draft")),
             additions=pull.get("additions", 0), deletions=pull.get("deletions", 0), paths=[f.path for f in files],
-            deleted={f.path for f in files if f.status == "deleted"},
+            deleted={f.path for f in files if f.status == "deleted"
+                     or (not f.additions and any(_ASSERTS.search(line) for line in f.removed()))},
         )
 
 
