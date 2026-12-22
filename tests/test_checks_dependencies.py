@@ -1248,6 +1248,13 @@ def test_only_an_exact_requirement_is_a_pin():
     ]
 
 
+def test_a_pin_can_be_between_parentheses():
+    lines = ["litellm (==1.82.8)", "rich[jupyter] ( == 13.0.0 ) ; python_version > '3.9'", "click (>=8,<9)", "flask (==3.0", "jinja2 ==3.0)", "six (===1.16.0)", "attrs (==23.1.0,<24)"]
+    found = [("pypi", "litellm", "1.82.8"), ("pypi", "rich", "13.0.0")]
+    assert [pin[:3] for pin in pins(diff("requirements.txt", lines))] == found
+    assert [pin[:3] for pin in pins(diff("pyproject.toml", ["[project]", f"dependencies = {lines[:3]}".replace("'3.9'", "3.9")], new=True))] == found
+
+
 def test_a_bump_is_a_pin_and_an_unchanged_line_is_not():
     text = diff("requirements.txt", ["requests==2.19.1"], removed=["requests==2.18.0"], context=["flask==0.12"])
     assert new_names(text) == []

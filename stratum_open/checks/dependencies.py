@@ -32,13 +32,13 @@ a dependency:
 With `dependencies.known_vulnerabilities` on, every dependency an added line
 sets to one exact version, new or bumped, is also looked up in the OSV
 database (osv.dev), and gets a finding when that version has published
-advisories. Exact means `name==1.2.3` in a requirements file or
-pyproject.toml, a bare `1.2.3` in a Poetry table or package.json, `=1.2.3`
-in Cargo.toml (a bare version there is a range) and a go.mod requirement. A
-range has no single answer, so it gets no such finding. The finding's severity
-is the highest OSV labels any of the advisories with; when it labels none, the
-finding is medium. A version OSV lists as malicious gets `deps/malicious`
-instead, critical and for a maintainer.
+advisories. Exact means `name==1.2.3` or `name (==1.2.3)` in a requirements
+file or pyproject.toml, a bare `1.2.3` in a Poetry table or package.json,
+`=1.2.3` in Cargo.toml (a bare version there is a range) and a go.mod
+requirement. A range has no single answer, so it gets no such finding. The
+finding's severity is the highest OSV labels any of the advisories with; when
+it labels none, the finding is medium. A version OSV lists as malicious gets
+`deps/malicious` instead, critical and for a maintainer.
 
 A new dependency with no exact version is looked up as its registry's newest
 version, only to see whether that is malicious. OSV isn't asked by name alone,
@@ -994,7 +994,7 @@ _PEP440 = re.compile(
 )
 _SEMVER = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$")
 _PRE = {"a": 0, "alpha": 0, "b": 1, "beta": 1, "c": 2, "rc": 2, "pre": 2, "preview": 2}
-_PIN = re.compile(r"^==\s*([\w.!+-]+)(?:\s*;.*|\s*\\|\s+--.*)?$", re.S)
+_PIN = re.compile(r"^(\()?\s*==\s*([\w.!+-]+)(?(1)\s*\))(?:\s*;.*|\s*\\|\s+--.*)?$", re.S)  # Poetry writes `name (==1.0)`
 
 
 def version_key(version: str, ecosystem: str) -> tuple | None:
@@ -1057,7 +1057,7 @@ def _pinned(text: str) -> str | None:
     """The version of a PEP 508 requirement that is `name==version` and nothing else."""
     match = _NAME.match(re.sub(r"(?:^|\s)#.*$", "", text).strip())
     pin = _PIN.match(match.group(3).strip()) if match else None
-    return pin.group(1) if pin else None
+    return pin.group(2) if pin else None
 
 
 def _toml_version(text: str) -> str | None:
