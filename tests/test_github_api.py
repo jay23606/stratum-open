@@ -263,6 +263,30 @@ def test_a_failed_check_needs_no_workflow_runs(monkeypatch):
     assert not [path for path, _ in asked if path == "runs" or "/actions/" in path]
 
 
+def test_a_run_that_a_newer_one_cancelled_isnt_a_failure(monkeypatch):
+    # Opened, then labelled, with `cancel-in-progress`: two runs of one workflow on the commit, each its own check suite.
+    first = check_run("tests", "cancelled", started="09:00", completed="09:01")
+    found = {"check-runs": [], "statuses": [], "runs": []}
+    gh, _, _ = ci_reader(monkeypatch, found)
+
+    def ci(*runs, at="2026-03-02T10:00:00Z"):
+        found["check-runs"] = [{**run, "check_suite": {"id": n}} for n, run in enumerate(runs)]
+        now, then = gh.ci_state("a" * 40, ignore=set()), gh.ci_state_at("a" * 40, at, ignore=set())
+        assert now == then
+        return now
+
+    second = check_run("tests", started="09:01", completed="09:06")
+    assert ci(first, second) == ci(second, first) == CI.PASSED
+    assert ci(first, {**second, "started_at": first["started_at"]}) == CI.PASSED  # both began in the same second
+    assert ci(first, {**second, "conclusion": "failure"}) == CI.FAILED
+    assert ci(first, {**second, "status": "in_progress", "conclusion": None}) == CI.PENDING
+    assert ci(first, {**second, "status": "queued", "conclusion": None, "started_at": None}) == CI.PENDING
+    # With no later run of the same job, a cancelled one still counts.
+    assert ci(first) == ci(first, check_run("lint", started="09:01")) == CI.FAILED
+    assert ci(check_run("tests", started="08:00", completed="08:05"), first) == CI.FAILED
+    assert ci(first, {**first, "started_at": "2026-03-02T09:02:00Z", "completed_at": "2026-03-02T09:03:00Z"}) == CI.FAILED
+
+
 def test_a_held_workflow_named_like_stratums_check_is_still_held(monkeypatch):
     # The project's tests in a workflow called "Stratum", or beside the Stratum job: the check's name doesn't hide them.
     found = {"check-runs": [check_run("cla")], "statuses": [], "runs": [workflow_run("Stratum", "action_required")]}

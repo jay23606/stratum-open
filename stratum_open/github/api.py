@@ -308,7 +308,8 @@ class GitHub:
         runs say: failed when one failed, held when a workflow waits for a
         maintainer's approval, pending while one runs, none when there are
         none, else passed. Stratum's own checks (`ignore`, by name) and
-        workflow don't count."""
+        workflow don't count, nor does a cancelled run when a later one has
+        its name."""
         runs = [r for r in self.paginate(f"{self._r}/commits/{sha}/check-runs") if r.get("name") not in ignore]
         status = self.get(f"{self._r}/commits/{sha}/status")
         # The statuses come 30 to a page; `state` sums them all up. With none it says pending, which isn't one running.
@@ -533,6 +534,11 @@ def _ci_verdict(runs: list[dict], states: list[str | None], held: Callable[[], b
     """A failure counts first, whatever else is held or running, so `held`
     (which reads the workflow runs) is asked only when nothing failed: a
     failing PR costs no request, and a read that fails can't lose it."""
+    # With `cancel-in-progress`, a newer run of a workflow cancels the one before it, and the commit keeps both. So a
+    # cancelled run counts only when no other run of that name started after it (or in the same second, or is queued).
+    runs = [r for r in runs if r.get("conclusion") != "cancelled" or not any(
+        o.get("name") == r.get("name") and o.get("conclusion") != "cancelled"
+        and (not o.get("started_at") or o["started_at"] >= (r.get("started_at") or "")) for o in runs)]
     if any(r.get("conclusion") in ("failure", "timed_out", "cancelled", "action_required") for r in runs) or any(
         s in ("failure", "error") for s in states
     ):
