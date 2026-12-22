@@ -645,6 +645,17 @@ def test_every_rule_that_takes_an_answer_is_one_that_outlasts_an_outage():
     assert rules - {"deps/new", "deps/lookalike"} == {*dependencies.REGISTRY_RULES, *dependencies.OSV_RULES}
 
 
+def test_the_summary_says_that_a_drafts_label_isnt_applied():
+    pr = PR(new_file("app/a.py", *TOTAL[:2]))
+    assert pr.review()[1] == READY and "not applied" not in pr.gh.issue_comments(7)[-1]["body"]
+    pr.push(new_file("app/a.py", *TOTAL), "app/a.py")
+    pr.gh.pulls[7]["draft"] = True
+    assert pr.review(DIVISION, full=True)[1:] == (READY, "failure")
+    assert "**Triage:** `triage: needs work` (not applied: this PR is a draft, so the label stays as it was)" in pr.gh.issue_comments(7)[-1]["body"]
+    pr.gh.pulls[7]["draft"] = False
+    assert pr.review()[1] == "triage: needs work" and "not applied" not in pr.gh.issue_comments(7)[-1]["body"]
+
+
 # ── a call to GitHub that fails once ─────────────────────────────────────
 
 
