@@ -675,6 +675,65 @@ def test_a_byte_order_mark_hides_nothing_on_the_first_line_of_a_workflow(line, r
     assert rule in workflow_rules([line]) and rule in workflow_rules(["\ufeff" + line])
 
 
+HEAD = "${{ github.event.pull_request.head.sha }}"
+CHECKOUT = ["on: pull_request_target", "jobs:", "  a:", "    steps:", "      - uses: actions/checkout@" + "a" * 40]
+
+
+@pytest.mark.parametrize("rule, lines", [
+    ("workflow/pull-request-target", ["on:", "  [push, pull_request_target]"]),
+    ("workflow/pull-request-target", ["on: [push,", "     pull_request_target]"]),
+    ("workflow/pull-request-target", ["on: { push: {}, pull_request_target: { types: [opened] } }"]),
+    ("workflow/pull-request-target", ["on: {", "  pull_request_target }"]),
+    ("workflow/pull-request-target", ["on:", "- >-", "  pull_request_target"]),
+    ("workflow/pull-request-target", ["on:", "  ? pull_request_target"]),
+    ("workflow/pull-request-target", ["on:", '  "pull_request\\x5ftarget": NULL']),
+    ("workflow/pull-request-target", ["--- # The CI", " on: pull_request_target"]),
+    ("workflow/pwn-request", [*CHECKOUT, "        with:", f'          "ref": {HEAD}']),
+    ("workflow/pwn-request", [*CHECKOUT, f'        with: {{ ref: "{HEAD}" }}']),
+    ("workflow/pwn-request", [*CHECKOUT, "        with:", "          ref: >-", f"            {HEAD}"]),
+    ("workflow/pwn-request", [*CHECKOUT, "        with:", f"          REF: {HEAD}"]),
+    ("workflow/pwn-request", [*CHECKOUT, f'        with: {{ env: a, Ref: "{HEAD}" }}']),
+    ("workflow/write-all", ['"permissions" : "write-all"']),
+    ("workflow/write-permission", ["permissions:", '  "contents": write']),
+    ("workflow/write-permission", ["permissions:", "  contents:", "    write"]),
+    ("workflow/write-permission", ['permissions: { issues: read, "c\\u006fntents": "\\x77rite" }']),
+    ("workflow/unpinned-action", ['      - "uses": evil/action@main']),
+    ("workflow/unpinned-action", ["      - uses: >-", "          evil/action@main"]),
+    ("workflow/unpinned-action", ["    steps: [{ uses: actions/checkout@" + "a" * 40 + " }, { uses: evil/action@main }]"]),
+    ("workflow/self-hosted-pr", ["on: pull_request", "jobs:", "  a:", '    "runs-on": self-hosted']),
+    ("workflow/self-hosted-pr", ["on: pull_request", "jobs:", "  a:", "    runs-on: [linux,", "              self-hosted]"]),
+])
+def test_a_workflow_is_read_the_same_however_its_yaml_is_written(rule, lines):
+    for context in ([], ["# A line above, so the diff starts elsewhere."]):  # the whole file, then a part of it
+        text = diff(WORKFLOW, lines, context=context, new=not context, start=1 if not context else 9)
+        assert [f.line_start for f in run(text) if f.rule == rule] == [len(lines) if not context else 9 + len(lines)]
+
+
+@pytest.mark.parametrize("lines", [
+    # Passing the head's name through a variable is what the injection finding advises.
+    [*CHECKOUT, "        with:", "          fetch-depth: 1", "        env:", f"          REF: {HEAD}"],
+    [*CHECKOUT, f'        with: {{ fetch-depth: 1 }}', f'        env: {{ REF: "{HEAD}" }}'],
+    [*CHECKOUT, "        with:", "          ref: main", f"            # not {HEAD}"],
+    [*CHECKOUT, "      - name: |", f"          ref: {HEAD}", "          uses: evil/action@main"],
+    [*CHECKOUT, "      - run: |", f"          ref: {HEAD}", "          uses: evil/action@main", "          - self-hosted"],
+])
+def test_text_that_only_looks_like_a_setting_is_not_one(lines):
+    found = {rule for rule in workflow_rules(lines) if rule.startswith("workflow/")}
+    assert found == {"workflow/pull-request-target"}
+
+
+@pytest.mark.parametrize("value", ["${{ steps.a.outputs.b }}", "|"])
+def test_an_output_named_after_a_trigger_is_not_one(value):
+    lines = ["on: push", "jobs:", "  a:", "    outputs:", f"      pull_request_target: {value}", "", "    steps: []"]
+    assert "workflow/pull-request-target" not in workflow_rules(lines)
+
+
+def test_a_workflow_line_the_file_text_disagrees_on_is_judged_as_the_diff_shows_it():
+    text = diff(WORKFLOW, ["      - uses: evil/action@main"], context=["    steps:"], start=5)
+    before = "on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: make\n"  # a push behind
+    assert only(run(text, contents={WORKFLOW: before}), "workflow/unpinned-action").line_start == 6
+
+
 @pytest.mark.parametrize("checkout", [
     "          ref: ${{ github.event.pull_request.head.ref }}",
     "          ref: ${{ github.head_ref }}",
@@ -985,6 +1044,7 @@ def test_a_steps_script_is_found_however_it_is_written(job, lines):
 
 @pytest.mark.parametrize("line", [
     "{run: a, " * 4_000, "{run: " + "a: b, " * 6_000, "a" + " " * 40_000 + "b", "{" * 40_000, "{" + ", " * 20_000, "{," + " " * 40_000, "{" + '"a", ' * 8_000 + '"', "{" + '\\"' * 20_000, "{" + ',"\\' * 13_000, "{" + ",'" * 13_333, "run: " + "&a " * 13_000, "run: |" + "-" * 40_000 + "x", "- " * 20_000, '"' * 40_000, "a" * 40_000,
+    "{uses: a@b, " * 3_333, "{contents: write, " * 2_222, "{" + '"\\x61": ' * 5_000, "{with: {ref: " * 3_000, "ref: github.head_ref " * 2_000, "\\x4" * 10_000,
 ])
 def test_a_long_line_that_may_start_a_script_is_read_fast(line):
     start = time.process_time()

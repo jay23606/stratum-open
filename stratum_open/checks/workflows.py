@@ -47,28 +47,20 @@ def check(files: list[FileDiff], contents: dict[str, str] | None = None) -> list
 
 
 def _check_file(file: FileDiff, contents: dict[str, str] | None, workflow: bool, added_lines: list[tuple[int, str]]) -> list[Finding]:
-    # YAML allows a byte order mark at the start of a file, before `on:` or `permissions:`.
-    lines, added_lines = ([(number, text.removeprefix("\ufeff")) for number, text in some] for some in (view(file, contents), added_lines))
+    # The file's text can be a push behind the diff, so where the two differ the diff's lines count.
+    scripts, plain = _read(sorted((dict(view(file, contents)) | file.new_side()).items()))
     added = {number for number, _ in added_lines}
     findings: list[Finding] = []
-    scripts = _script_lines(lines)
     if workflow:
-        findings.extend(_pull_request_target(file.path, lines, added, scripts))
-    pr_triggered = workflow and any(_triggers(text) for _, text in lines)
-    for number, text in added_lines:
-        if _yaml_comment(text) and number not in scripts:
-            continue
-        # A note after a value is a comment, not config: `contents: read  # was
-        # contents: write` grants `read`. Inside a `run:` script a `#` can sit
-        # inside quotes, so script lines are read as they are.
-        yaml = text if number in scripts else _strip_comment(text)
-        findings.extend(_permissions(file.path, number, yaml))
-        uses = _USES.match(text)
-        if uses:
+        findings.extend(_pull_request_target(file.path, plain, added))
+    pr_triggered = workflow and any(map(_triggers, plain.values()))
+    for number in sorted(added & plain.keys()):
+        findings.extend(_permissions(file.path, number, plain[number]))
+        for uses in _USES.finditer(plain[number]):
             findings.extend(_unpinned(file.path, number, uses.group("target")))
         if number in scripts:
             findings.extend(_injection(file.path, number, scripts[number]))
-        if pr_triggered and _SELF_HOSTED.search(yaml):
+        if pr_triggered and _SELF_HOSTED.search(plain[number]):
             findings.append(_self_hosted(file.path, number))
     return findings
 
@@ -80,10 +72,6 @@ def _finding(path: str, number: int | None, rule: str, title: str, detail: str, 
         line_start=number, line_end=number, suggestion=suggestion, source="check", rule=rule,
         confidence=0.9, needs_human=needs_human,
     )
-
-
-def _yaml_comment(text: str) -> bool:
-    return text.lstrip().startswith("#")
 
 
 # A quoted scalar starts at the beginning of a node, so a `'` in `Bob's job` is
@@ -129,10 +117,9 @@ def _strip_comment(text: str) -> str:
 
 # ── pull_request_target ──────────────────────────────────────────────────
 
-_ON = re.compile(r"""^\s*["']?on["']?\s*:(?P<rest>.*)$""")
-_TRIGGER_KEY = re.compile(
-    r"""^\s*(?:-\s+)?["']?(?P<name>pull_request(?:_target)?)["']?\s*(?::\s*(?:\{.*|(?:null|~)\s*)?)?$"""
-)
+# These patterns, and those of the permissions, actions and runners below, read a line as `_read` writes it.
+_ON = re.compile(r"^on:.*", re.MULTILINE)
+_TRIGGER_KEY = re.compile(r"^(?:[-?] )?(pull_request(?:_target)?)(?:: ?(?i:null|~)?)?$", re.MULTILINE)
 _HEAD = (
     r"github\.event\.pull_request\.head\.(?:sha|ref|repo\.full_name)|github\.head_ref"
     r"|github\.event\.pull_request\.(?:number|merge_commit_sha)|github\.event\.number|refs/pull/"
@@ -142,36 +129,21 @@ _HEAD = (
 # `concurrency:`) isn't a checkout. Only the line's first git command is tried:
 # what follows it includes what follows any other.
 _HEAD_CHECKOUT = re.compile(
-    rf"^\s*(?:-\s+)?(?:ref|repository)\s*:.*(?:{_HEAD})"
-    rf"|^(?>.*?\bgit\s+(?:checkout|fetch|switch|pull)\b).*(?:{_HEAD})|\bgh\s+pr\s+checkout\b"
+    rf"^(?:ref|repository):.*(?:{_HEAD})"
+    rf"|^(?>.*?\bgit\s+(?:checkout|fetch|switch|pull)\b).*(?:{_HEAD})|\bgh\s+pr\s+checkout\b", re.MULTILINE
 )
 
 
 def _triggers(text: str) -> set[str]:
     """The pull request triggers a line of `on:` names, if it is one."""
-    if _yaml_comment(text):
-        return set()
-    text = _strip_comment(text)
-    on = _ON.match(text)
-    if on:
-        return set(re.findall(r"\bpull_request(?:_target)?\b", on.group("rest")))
-    key = _TRIGGER_KEY.match(text)
-    return {key.group("name")} if key else set()
+    return set(re.findall(r"\bpull_request(?:_target)?\b", " ".join(_ON.findall(text) + _TRIGGER_KEY.findall(text))))
 
 
-def _pull_request_target(path: str, lines: list[tuple[int, str]], added: set[int],
-                         scripts: dict[int, str]) -> list[Finding]:
-    targets = [number for number, text in lines if "pull_request_target" in _triggers(text)]
+def _pull_request_target(path: str, plain: dict[int, str], added: set[int]) -> list[Finding]:
+    targets = [number for number, text in plain.items() if "pull_request_target" in _triggers(text)]
     if not targets:
         return []
-    # A note after a value is a comment, not config: `ref: main  # never
-    # github.event.pull_request.head.sha` checks out `main`. A `#` inside a
-    # `run:` script can be inside quotes, so those lines are read as they are.
-    checkouts = [
-        number for number, text in lines
-        if not _yaml_comment(text)
-        and _HEAD_CHECKOUT.search(text if number in scripts else _strip_comment(text))
-    ]
+    checkouts = [number for number, text in plain.items() if _HEAD_CHECKOUT.search(text)]
     new_targets = [n for n in targets if n in added]
     new_checkouts = [n for n in checkouts if n in added]
     if checkouts and (new_targets or new_checkouts):
@@ -245,7 +217,7 @@ def _permissions(path: str, number: int, text: str) -> list[Finding]:
 
 # ── actions pinned to something movable ──────────────────────────────────
 
-_USES = re.compile(r"""^\s*(?:-\s+)?uses\s*:\s*["']?(?P<target>[^\s"'#]+)""")
+_USES = re.compile(r"^uses: (?P<target>[^\s#]+)", re.MULTILINE)
 _SHA = re.compile(r"[0-9a-fA-F]{40}")
 
 
@@ -292,7 +264,8 @@ _YAML = [re.compile(
     rf"""|(?P<text>"(?:\\.|[^"\\])*+"|'(?:''|[^'])*+'|(?P<open>["']).*"""
     rf"""|(?:[^\s:{end}]|:(?![\s{end}]|$)|\s++(?![#{end}]|:[\s{end}]|:?$))++)(?P<key>\s*:)?)?"""
 ) for end in ("", r"\[\]{},")]
-_SCRIPT_KEY = re.compile(r'''(["']?)(?:run|script)\1|".*\\.*"''')  # with an escape in it, a key can spell anything
+_ESCAPE = re.compile(r"\\(?:x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|U000([0-9a-fA-F]{5}))")  # in double quotes, a character by its number
+_DOCUMENT = re.compile(r"^(?:---|\.\.\.)(?!\S)")
 _EXPRESSION = re.compile(r"\$\{\{(.*?)\}\}")
 # Text anyone can set by opening an issue or a PR, or pushing a branch.
 _UNTRUSTED = re.compile(
@@ -306,56 +279,89 @@ _BASE_REPO = re.compile(r"\.(?:base|repository)\.")
 _YES_OR_NO = re.compile(r"'[^']*'|\b(?:contains|startsWith|endsWith)\((?:[^()']|'[^']*')*\)", re.IGNORECASE)
 
 
-def _script_lines(lines: list[tuple[int, str]]) -> dict[int, str]:
+def _read(lines: list[tuple[int, str]]) -> tuple[dict[int, str], dict[int, str]]:
     """The script text on each line that has some: what a `run:` or `script:`
     key (github-script, ssh actions) is set to. One with keys or a list under
-    it is no script: a job called `run`, or the `run:` in `defaults:`."""
+    it is no script: a job called `run`, or the `run:` in `defaults:`.
+
+    And what each line sets, always written the same way: every key on a line
+    of its own (`ref: main`), without quotes, and without braces or comments.
+    A value that goes on from the line above has its key before it again."""
     scripts: dict[int, str] = {}
+    plain: dict[int, str] = {}
     script = False  # whether the value being read is one
-    column: float = 0  # where that value's key, or the `-` before it, starts
+    key = ""  # that value's key, or the `-` before it
+    column: float = 0  # where that starts
     depth = previous = 0  # how many braces and brackets are open, and the line before
     goes_on = ""  # what the next line can go on with: a string (its quote), a block (`|`), or plain text, in braces (`x`) or not (` `)
     last = ""  # the last text read, which a `:` on a line of its own makes a key
+    inputs: tuple[float, float] = (inf, 0)  # where the `with:` being read is: how many braces deep, or else how far in
     whole = True  # past a gap, a line can be from inside a string, so only a block it starts can keep a script below from being seen
     for number, text in lines:
         if number != previous + 1:  # a gap in what the diff shows
-            script, column, depth, goes_on, whole = False, inf, 0, "", False
+            script, key, column, depth, goes_on, inputs, whole = False, "", inf, 0, "", (inf, 0), False
         previous = number
+        text = text.removeprefix("\ufeff")  # YAML allows a byte order mark at the start of a file, before `on:` or `permissions:`
         indent = len(text) - len(text.lstrip())
+        comment = text.lstrip().startswith("#")
         if goes_on in ("|", " "):
             if indent > column or not text.strip():
                 if script:
                     scripts[number] = text
+                if text.strip() and (script or goes_on == "|" or not comment):
+                    plain[number] = f"{key} {text.strip()}"
                 continue
             goes_on = ""
-        if not text.strip() or (not goes_on and _yaml_comment(text)):
+        text = _DOCUMENT.sub("   ", text)
+        if not text.strip() or (not goes_on and comment):
             continue
         if not goes_on and not depth and indent <= column:
             script = False
         if goes_on == "x" and text.lstrip().startswith(":"):
             goes_on = ""  # `{? run`, and its `:` on the next line
-        text, at, keyed = goes_on + text, 0, False
+        text, at, keyed, written = goes_on + text, 0, False, ""
         while piece := _YAML[depth > 0].match(text, at):
-            at, goes_on = piece.end(), ""
+            at, goes_on, mark = piece.end(), "", piece["mark"]
             if piece["key"] and (depth or not keyed):
-                last, column, keyed = piece["text"], piece.start("node"), True
-                script = bool(_SCRIPT_KEY.fullmatch(last))
-            elif piece["mark"]:
-                script = piece["mark"] == ":" and bool(_SCRIPT_KEY.fullmatch(last))
+                last, column, keyed, mark = piece["text"], piece.start("node"), True, ":"
+            elif mark:
                 column = piece.start("mark")
-                depth = max(depth + (piece["mark"] in "[{") - (piece["mark"] in "]}"), 0)
+                depth = max(depth + (mark in "[{") - (mark in "]}"), 0)
+            if mark:
+                if mark == ":":
+                    name, place = _decoded(last.strip("\"'")), (depth, 0 if depth else column)
+                    if place > inputs:
+                        name = name.lower()  # GitHub reads an input's name in any case
+                    else:
+                        inputs = place if name == "with" else (inf, 0)
+                    key = f"{name}:"
+                elif mark in "-?":
+                    key = mark
+                script = mark == ":" and name in ("run", "script")
+                written += f"\n{key}" if mark in "-?:" else ""
             elif piece["block"]:
                 goes_on = "|"
+                written += " |"
             elif piece["text"]:
                 last = piece["text"]
                 goes_on = piece["open"] or ("" if last[0] in "\"'" else "x" if depth else " ")
+                value = last if depth else text[piece.start("text"):]
                 if script:
-                    scripts[number] = scripts.get(number, "") + (piece[0] if depth else text[piece.start():])
+                    scripts[number] = scripts.get(number, "") + value
+                else:
+                    value = _strip_comment(value)
+                written = f"{written or key} " + value.strip("\"' ")
                 if not depth:
                     break
+        if written:
+            plain[number] = written
         if not whole and not script and goes_on != "|":
             depth, goes_on = 0, ""
-    return scripts
+    return {number: _decoded(text) for number, text in scripts.items()}, {number: _decoded(text) for number, text in plain.items()}
+
+
+def _decoded(text: str) -> str:
+    return _ESCAPE.sub(lambda escape: chr(int(escape[escape.lastindex or 0], 16)), text)
 
 
 def _injection(path: str, number: int, text: str) -> list[Finding]:
@@ -386,9 +392,7 @@ def _injection(path: str, number: int, text: str) -> list[Finding]:
 
 # ── self-hosted runners ──────────────────────────────────────────────────
 
-_SELF_HOSTED = re.compile(
-    r"^\s*(?:-\s+)?runs-on\s*:.*\bself-hosted\b|^\s*labels\s*:.*\bself-hosted\b|^\s*-\s+[\"']?self-hosted[\"']?\s*$"
-)
+_SELF_HOSTED = re.compile(r"^(?:runs-on|labels):.*\bself-hosted\b|^- self-hosted$", re.MULTILINE)
 
 
 def _self_hosted(path: str, number: int) -> Finding:
