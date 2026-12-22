@@ -281,10 +281,32 @@ def test_a_run_that_a_newer_one_cancelled_isnt_a_failure(monkeypatch):
     assert ci(first, {**second, "conclusion": "failure"}) == CI.FAILED
     assert ci(first, {**second, "status": "in_progress", "conclusion": None}) == CI.PENDING
     assert ci(first, {**second, "status": "queued", "conclusion": None, "started_at": None}) == CI.PENDING
+    # A label that starts the workflow again can cancel the first run and skip every job: nothing failed.
+    assert ci(first, {**second, "conclusion": "skipped"}) == CI.NONE
     # With no later run of the same job, a cancelled one still counts.
     assert ci(first) == ci(first, check_run("lint", started="09:01")) == CI.FAILED
     assert ci(check_run("tests", started="08:00", completed="08:05"), first) == CI.FAILED
     assert ci(first, {**first, "started_at": "2026-03-02T09:02:00Z", "completed_at": "2026-03-02T09:03:00Z"}) == CI.FAILED
+
+
+def test_ci_whose_every_job_was_skipped_isnt_a_pass(monkeypatch):
+    # Jobs whose `if:` is false, such as tests that need secrets on a fork's PR: nothing ran.
+    skipped = [check_run("tests", "skipped"), check_run("e2e", "skipped")]
+    found = {"check-runs": skipped, "statuses": [], "runs": []}
+    gh, _, _ = ci_reader(monkeypatch, found)
+
+    def at_close():
+        return gh.ci_state_at("a" * 40, "2026-03-02T10:00:00Z", ignore={"Stratum"})
+
+    assert gh.ci_state("a" * 40, ignore={"Stratum"}) == at_close() == CI.NONE
+    found["check-runs"] = [*skipped, check_run("Stratum")]
+    assert gh.ci_state("a" * 40, ignore={"Stratum"}) == at_close() == CI.NONE
+    found["check-runs"] = [*skipped, check_run("lint")]
+    assert gh.ci_state("a" * 40, ignore={"Stratum"}) == at_close() == CI.PASSED
+    found["check-runs"] = [*skipped, check_run("lint", None, "in_progress")]
+    assert gh.ci_state("a" * 40, ignore={"Stratum"}) == at_close() == CI.PENDING
+    found["check-runs"], found["statuses"] = skipped, [{"context": "docs", "state": "success", "created_at": "2026-03-02T09:00:00Z"}]
+    assert at_close() == CI.PASSED  # a status did pass
 
 
 def test_a_held_workflow_named_like_stratums_check_is_still_held(monkeypatch):

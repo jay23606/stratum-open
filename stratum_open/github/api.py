@@ -307,9 +307,9 @@ class GitHub:
         """What the commit's checks, statuses and `pull_request` workflow
         runs say: failed when one failed, held when a workflow waits for a
         maintainer's approval, pending while one runs, none when there are
-        none, else passed. Stratum's own checks (`ignore`, by name) and
-        workflow don't count, nor does a cancelled run when a later one has
-        its name."""
+        none or every job was skipped, else passed. Stratum's own checks
+        (`ignore`, by name) and workflow don't count, nor does a cancelled
+        run when a later one has its name."""
         runs = [r for r in self.paginate(f"{self._r}/commits/{sha}/check-runs") if r.get("name") not in ignore]
         status = self.get(f"{self._r}/commits/{sha}/status")
         # The statuses come 30 to a page; `state` sums them all up. With none it says pending, which isn't one running.
@@ -545,7 +545,7 @@ def _ci_verdict(runs: list[dict], states: list[str | None], held: Callable[[], b
         return CI.FAILED
     if held():
         return CI.HELD
-    if not runs and not states:
+    if not states and all(r.get("conclusion") == "skipped" for r in runs):
         return CI.NONE
     if any(r.get("status") != "completed" for r in runs) or any(s == "pending" for s in states):
         return CI.PENDING
