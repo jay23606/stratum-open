@@ -645,6 +645,64 @@ def test_every_rule_that_takes_an_answer_is_one_that_outlasts_an_outage():
     assert rules - {"deps/new", "deps/lookalike"} == {*dependencies.REGISTRY_RULES, *dependencies.OSV_RULES}
 
 
+# ── a call to GitHub that fails once ─────────────────────────────────────
+
+
+@pytest.mark.parametrize("call", ["edit_review_comment", "review_threads", "edit_comment"])
+def test_a_models_comment_is_closed_by_a_later_review_when_one_couldnt(call):
+    fixed = new_file("app/a.py", *TOTAL[:4], "    return half / n if n else 0")
+    pr = PR(new_file("app/a.py", *TOTAL[:2]))
+    pr.review()
+    pr.push(new_file("app/a.py", *TOTAL), "app/a.py")
+    if call == "edit_comment":  # the summary, with what the review found
+        fail_once(pr.gh, call)
+    pr.review(DIVISION)
+    assert pr.threads() == OPEN[:1]
+    pr.push(fixed, "app/a.py")
+    if call != "edit_comment":
+        fail_once(pr.gh, call)
+        assert pr.review()[0] == [] and pr.threads() == OPEN[:1]
+    assert pr.review() == ([], READY, "success") and pr.threads() == [("Division by zero", "Resolved: the review no longer reports this.")]
+
+
+def test_a_models_comment_stays_open_while_nothing_says_its_finding_is_gone():
+    code = new_file("app/a.py", *TOTAL)
+
+    def open_after(change, *findings):
+        pr = PR(code + new_file("z.txt", "z"))
+        pr.review(DIVISION)
+        body = pr.gh.issue_comments(7)[-1]
+        data = json.loads(base64.b64decode(publish._STATE.search(body["body"])[1]))
+        change(pr, data)
+        body["body"] = publish._STATE.sub(f"<!-- stratum:state {base64.b64encode(json.dumps(data).encode()).decode()} -->", body["body"])
+        pr.push(code + new_file("z.txt", "zz"), "z.txt")
+        pr.review()
+        return pr.threads() == OPEN[:1]
+
+    def lost(pr, data, **fields):
+        data.update(findings=[], **fields)
+        for key in [key for key, value in fields.items() if value is None]:
+            del data[key]
+
+    assert open_after(lambda pr, data: None)
+    assert open_after(lambda pr, data: lost(pr, data, lost=True))  # it had no room
+    assert open_after(lambda pr, data: lost(pr, data, lost=None, cut=True))  # an older release's, and v0.3.0's
+    assert open_after(lambda pr, data: lost(pr, data, lost=None, cut=None))
+    assert not open_after(lambda pr, data: lost(pr, data, lost=None, cut=False))
+
+
+def test_a_models_comment_stays_open_while_its_file_is_unread():
+    pr = PR(new_file("app/a.py", *TOTAL[:2]))
+    pr.review()
+    pr.push(new_file("app/a.py", *TOTAL), "app/a.py")
+    fail_once(pr.gh, "edit_comment")
+    pr.review(DIVISION)
+    context = pr.ctx()
+    context.model = None
+    review_pull(context, 7)
+    assert pr.state().unread == ["app/a.py"] and pr.threads() == OPEN[:1]
+
+
 # ── a finding that's hidden for a while ──────────────────────────────────
 
 

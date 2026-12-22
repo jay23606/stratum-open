@@ -576,6 +576,9 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
                     f.rule == "deps/malicious" and f.path == thread["path"]
                     and f.title.removesuffix("is listed as malicious") in thread["comments"][0]["body"] for f in findings)
                 gone.setdefault(marker[0], COVERED if worse else "Fixed: the check no longer finds this.")
+            elif marker and marker[0] not in saved_before | current and state.lost is False and thread["path"] not in unread:
+                # One of the model's that an earlier review couldn't close, or couldn't save: only its comment is left.
+                gone.setdefault(marker[0], "Resolved: the review no longer reports this.")
         gone = {fp: why for fp, why in gone.items() if fp not in current}  # one that was covered may be back, the other ignored meanwhile
         publish.update_threads(gh, number, threads, gone, bot=ctx.bot, log=ctx.log)
         # A check's finding on a moved file can be on a line the diff doesn't show: it's listed in the summary.
