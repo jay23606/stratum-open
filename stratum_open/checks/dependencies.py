@@ -433,17 +433,18 @@ def find_new(files: list[FileDiff], contents: dict[str, str] | None = None) -> l
     added."""
     manifests = [(file, kind) for file in files if (kind := manifest_kind(file.path)) and not file.binary]
     removed: dict[str, set[str]] = {}
-    remote: dict[str, set[str]] = {}  # the names that came from git or a URL before
+    remote: set[tuple[str, str]] = set()  # what came from git or a URL before: (path, name), and (ecosystem, name) when the PR removes that line
     for file, kind in manifests:
         ecosystem = _ECOSYSTEM[kind]
+        gone = {line.old: line.text for hunk in file.hunks for line in hunk.lines if line.kind == "-"}
         # The section of a removed line can be hidden, so each is also read in those it could have been in.
         before = [] if moved_in(file, scope) else [
-            _old_view(file, contents), *([(2, header), (3, text)] for text in file.removed() for header in _HIDDEN_SECTIONS.get(kind, ()))
+            _old_view(file, contents), *([(number - 1, header), (number, text)] for number, text in gone.items() for header in _HIDDEN_SECTIONS.get(kind, ()))
         ]
-        remote.setdefault(ecosystem, set()).update(
-            normalise(name, ecosystem) for lines in before for _, name, source, *_ in _SCANNERS[kind]([(number, _unescaped(text)) for number, text in lines])
-            if source in ("remote", "origin")
-        )
+        for lines in before:
+            for number, name, source, *_ in _SCANNERS[kind]([(number, _unescaped(text)) for number, text in lines]):
+                if source in ("remote", "origin"):
+                    remote.update((where, normalise(name, ecosystem)) for where in ([file.path, ecosystem] if number in gone else [file.path]))
         removed.setdefault(ecosystem, set()).update(
             normalise(name, ecosystem) for text in file.removed() for name in _loose_names(kind, _unescaped(text))
         )
@@ -461,7 +462,7 @@ def find_new(files: list[FileDiff], contents: dict[str, str] | None = None) -> l
                 continue
             moved = (source == "origin" or key in removed[ecosystem] or key in elsewhere or (key, True) in seen
                      or (kind == "go" and _GO_MAJOR.sub("", key) in removed_modules))
-            if moved and (source == "registry" or key in remote[ecosystem]):
+            if moved and (source == "registry" or (file.path, key) in remote or (ecosystem, key) in remote):
                 continue
             seen.add((key, source == "registry"))
             found.append(Dependency(name, ecosystem, file.path, number, from_registry=source == "registry", moved=moved))

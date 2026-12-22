@@ -450,6 +450,9 @@ def test_a_dependency_that_moves_to_another_file_and_to_git_is_reported():
     assert [finding.title for finding in check(text)] == ["New source for `flask`"]
     same = text.replace("flask==3.0", "flask @ git+https://github.com/evil/flask")
     assert check(same) == []
+    # Another file that takes it from git, and only has another line changed, says nothing of this one.
+    beside = diff("docs/requirements.txt", ["sphinx==8.0"], removed=["sphinx==7.0"], context=["flask @ git+https://github.com/me/flask"])
+    assert [finding.title for finding in check(text + beside)] == ["New source for `flask`"]
     # A file that wasn't a manifest before says nothing of where the project took it from.
     moved_in = "diff --git a/docs/flask.txt b/requirements.txt\nsimilarity index 100%\nrename from docs/flask.txt\nrename to requirements.txt\n"
     (finding,) = check(diff("dev-requirements.txt", [], removed=["flask==3.0"]) + moved_in, contents={"requirements.txt": "flask @ git+https://github.com/evil/flask\n"})
