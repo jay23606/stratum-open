@@ -739,6 +739,9 @@ def test_a_workflow_line_the_file_text_disagrees_on_is_judged_as_the_diff_shows_
     "          ref: ${{ github.head_ref }}",
     "      - run: gh pr checkout ${{ github.event.pull_request.number }}",
     "          ref: ${{ github.event.pull_request.merge_commit_sha }}",
+    "          ref: ${{ github.event.pull_request['head'].sha }}",
+    "          ref: ${{ GitHub.Head_Ref }}",
+    "      - run: git fetch origin ${{ github.event . pull_request['head']['sha'] }}",
 ])
 def test_every_way_of_checking_out_the_head_counts(checkout):
     lines = ["on:", "  pull_request_target:", "jobs:", "  t:", "    steps:", "      - uses: actions/checkout@v4", "        with:", checkout]
@@ -866,6 +869,39 @@ def test_untrusted_text_beside_a_call_that_gives_true_or_false_is_script_injecti
     assert "workflow/script-injection" in workflow_rules([f"      - run: echo ${{{{ {expression} }}}}"])
 
 
+@pytest.mark.parametrize("expression", [
+    "GitHub.head_ref",
+    "github.event.issue.Title",
+    "github.event.issue['title']",
+    "github[ 'event' ].issue . title",
+    "github.event.commits[0]['message']",
+    "join(github.event.*.title)",
+    "'}}' && github.head_ref",
+    "toJSON(github.event.issue)",
+    "tojson( github['event'] )",
+    "toJSON(github)",
+    "fromJSON(toJSON(github.event.commits[0].author)).name",
+    "contains(toJSON(github.event.issue), 'x') || github.head_ref",
+])
+def test_untrusted_text_is_found_however_the_expression_is_written(expression):
+    quoted = expression.replace("'", "''")
+    for lines in ([f"      - run: echo ${{{{ {expression} }}}}"], [f"      - run: 'echo ${{{{ {quoted} }}}}'"],
+                  ["      - run: |", "          echo ${{", f"            {expression}", "          }}"]):
+        assert workflow_rules(lines).count("workflow/script-injection") == 1
+
+
+@pytest.mark.parametrize("expression", [
+    "github.event.issue['number']",
+    "github.event.pull_request.Base['ref']",
+    "toJSON(github.event.inputs)",
+    "toJSON(github.event.pull_request.number)",
+    "contains(toJSON(github.event.commits), '[skip ci]')",
+])
+def test_trusted_text_is_left_alone_however_the_expression_is_written(expression):
+    lines = ["      - run: |", f"          echo ${{{{ {expression} }}}}", "          echo github.head_ref"]
+    assert "workflow/script-injection" not in workflow_rules(lines)
+
+
 def test_an_expression_that_quotes_another_ones_start_is_read_whole():
     assert "workflow/script-injection" in workflow_rules(["      - run: echo ${{ github.event.issue.title || '${{' }}"])
 
@@ -877,6 +913,10 @@ def test_an_expression_that_quotes_another_ones_start_is_read_whole():
     ("${{ " + "contains(" * 5_000 + "github.head_ref }}", {"workflow/script-injection"}),
     ("${{ contains(" + "'a', " * 10_000 + "github.head_ref }}", {"workflow/script-injection"}),
     ("${{ contains(" + "'" * 40_001 + " }}", set()),
+    ("${{" * 13_000 + "'", set()),
+    ("${{ " + "toJSON(github.event.issue[" * 1_600 + " }}", set()),
+    ("${{ " + "github['event']" * 2_700 + " }}", set()),
+    ("${{ github" + " " * 40_000 + ".head_ref }}", {"workflow/script-injection"}),
     ("git fetch " * 10_000, set()),
     ("git fetch " * 10_000 + "refs/pull/1/head", {"workflow/pwn-request"}),
 ])

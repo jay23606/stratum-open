@@ -129,8 +129,8 @@ _HEAD = (
 # `concurrency:`) isn't a checkout. Only the line's first git command is tried:
 # what follows it includes what follows any other.
 _HEAD_CHECKOUT = re.compile(
-    rf"^(?:ref|repository):.*(?:{_HEAD})"
-    rf"|^(?>.*?\bgit\s+(?:checkout|fetch|switch|pull)\b).*(?:{_HEAD})|\bgh\s+pr\s+checkout\b", re.MULTILINE
+    rf"^(?:ref|repository):.*(?i:{_HEAD})"
+    rf"|^(?>.*?\bgit\s+(?:checkout|fetch|switch|pull)\b).*(?i:{_HEAD})|\bgh\s+pr\s+checkout\b", re.MULTILINE
 )
 
 
@@ -143,7 +143,7 @@ def _pull_request_target(path: str, plain: dict[int, str], added: set[int]) -> l
     targets = [number for number, text in plain.items() if "pull_request_target" in _triggers(text)]
     if not targets:
         return []
-    checkouts = [number for number, text in plain.items() if _HEAD_CHECKOUT.search(text)]
+    checkouts = [number for number, text in plain.items() if _HEAD_CHECKOUT.search(_PROPERTY.sub(r".\1", text))]
     new_targets = [n for n in targets if n in added]
     new_checkouts = [n for n in checkouts if n in added]
     if checkouts and (new_targets or new_checkouts):
@@ -266,17 +266,26 @@ _YAML = [re.compile(
 ) for end in ("", r"\[\]{},")]
 _ESCAPE = re.compile(r"\\(?:x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|U000([0-9a-fA-F]{5}))")  # in double quotes, a character by its number
 _DOCUMENT = re.compile(r"^(?:---|\.\.\.)(?!\S)")
-_EXPRESSION = re.compile(r"\$\{\{(.*?)\}\}")
-# Text anyone can set by opening an issue or a PR, or pushing a branch.
+# To its end, or the line's. A `}}` in a string in it doesn't end it.
+_EXPRESSION = re.compile(r"\$\{\{((?:'[^']*(?:'|$)|[^'])*?)(?:\}\}|$)")
+# In an expression, `issue['title']` and `issue . title` are other ways to write `issue.title`, and case doesn't matter.
+_PROPERTY = re.compile(r"(?<!\s)\s*+(?:\[\s*'([\w-]+)'\s*\]|\.\s*)")
+_EVENT = (
+    r"github\.event\.(?:issue|pull_request|comment|review|review_comment|head_commit|commits|pages|discussion"
+    r"|discussion_comment|workflow_run|\*)"
+)
+# Text anyone can set by opening an issue or a PR, or pushing a branch, by itself or in the JSON of an object that has it.
 _UNTRUSTED = re.compile(
-    r"(?<![\w.-])github\.event\.(?:issue|pull_request|comment|review|review_comment|head_commit|commits|pages|discussion"
-    r"|discussion_comment|workflow_run)(?:\.[\w-]+|\[[^\]]*\]|\.\*)*?"
+    rf"(?<![\w.-]){_EVENT}(?:\.[\w-]+|\[[^\]]*\]|\.\*)*?"
     r"\.(?:title|body|message|name|label|ref|email|head_ref|page_name|head_branch|display_title|default_branch)(?![\w.-])"
     r"|\bgithub\.head_ref\b"
+    rf"|\btoJSON\(\s*(?:github(?:\.event)?|{_EVENT}(?:\.(?:head|author|committer|\*)|\[[^][]*\])*)\s*\)", re.IGNORECASE
 )
-_BASE_REPO = re.compile(r"\.(?:base|repository)\.")
+_BASE_REPO = re.compile(r"\.(?:base|repository)\.", re.IGNORECASE)
 # A call that gives only true or false, whatever text it looks at. Strings are matched to step over one that spells such a call.
-_YES_OR_NO = re.compile(r"'[^']*'|\b(?:contains|startsWith|endsWith)\((?:[^()']|'[^']*')*\)", re.IGNORECASE)
+_YES_OR_NO = re.compile(
+    r"'[^']*'|\b(?:contains|startsWith|endsWith)\((?:[^()']|'[^']*'|\((?:[^()']|'[^']*')*\))*\)", re.IGNORECASE
+)
 
 
 def _read(lines: list[tuple[int, str]]) -> tuple[dict[int, str], dict[int, str]]:
@@ -346,10 +355,12 @@ def _read(lines: list[tuple[int, str]]) -> tuple[dict[int, str], dict[int, str]]
                 last = piece["text"]
                 goes_on = piece["open"] or ("" if last[0] in "\"'" else "x" if depth else " ")
                 value = last if depth else text[piece.start("text"):]
+                if not script:
+                    value = _strip_comment(value)
+                if last[0] == "'":
+                    value = value.replace("''", "'")
                 if script:
                     scripts[number] = scripts.get(number, "") + value
-                else:
-                    value = _strip_comment(value)
                 written = f"{written or key} " + value.strip("\"' ")
                 if not depth:
                     break
@@ -357,7 +368,11 @@ def _read(lines: list[tuple[int, str]]) -> tuple[dict[int, str], dict[int, str]]
             plain[number] = written
         if not whole and not script and goes_on != "|":
             depth, goes_on = 0, ""
-    return {number: _decoded(text) for number, text in scripts.items()}, {number: _decoded(text) for number, text in plain.items()}
+    opened = ""  # the start of an expression that goes on on the next line
+    for number, text in scripts.items():
+        scripts[number] = text = opened + _decoded(text)
+        opened = "${{ " if text.rfind("${{") > text.rfind("}}") else ""
+    return scripts, {number: _decoded(text) for number, text in plain.items()}
 
 
 def _decoded(text: str) -> str:
@@ -366,8 +381,7 @@ def _decoded(text: str) -> str:
 
 def _injection(path: str, number: int, text: str) -> list[Finding]:
     untrusted = []
-    # A `${{` after the last `}}` never closes, and looking from each one to the end of the line is quadratic.
-    for expression in _EXPRESSION.finditer(text, 0, text.rfind("}}") + 2):
+    for expression in _EXPRESSION.finditer(_PROPERTY.sub(r".\1", text)):
         # `.base.` and `.repository.` (not `.head_repository.`) name the base repo, which its maintainers control.
         pasted = _YES_OR_NO.sub(lambda match: match.group(0) if match.group(0).startswith("'") else " ", expression.group(1))
         untrusted += [match.group(0) for match in _UNTRUSTED.finditer(pasted) if not _BASE_REPO.search(match.group(0))]
