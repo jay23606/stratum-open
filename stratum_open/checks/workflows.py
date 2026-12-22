@@ -54,13 +54,14 @@ def _check_file(file: FileDiff, contents: dict[str, str] | None, workflow: bool,
     if workflow:
         findings.extend(_pull_request_target(file.path, plain, added))
     pr_triggered = workflow and any(map(_triggers, plain.values()))
-    for number in sorted(added & plain.keys()):
-        findings.extend(_permissions(file.path, number, plain[number]))
-        for uses in _USES.finditer(plain[number]):
+    for number, _ in added_lines:
+        text = plain.get(number, "")
+        findings.extend(_permissions(file.path, number, text))
+        for uses in _USES.finditer(text):
             findings.extend(_unpinned(file.path, number, uses.group("target")))
         if number in scripts:
             findings.extend(_injection(file.path, number, scripts[number]))
-        if pr_triggered and _SELF_HOSTED.search(plain[number]):
+        if pr_triggered and _SELF_HOSTED.search(text):
             findings.append(_self_hosted(file.path, number))
     return findings
 
@@ -318,7 +319,7 @@ def _read(lines: list[tuple[int, str]]) -> tuple[dict[int, str], dict[int, str]]
             if indent > column or not text.strip():
                 if script:
                     scripts[number] = text
-                if text.strip() and (script or goes_on == "|" or not comment):
+                if text.strip() and not comment:  # in a script too: one there runs nothing
                     plain[number] = f"{key} {text.strip()}"
                 continue
             goes_on = ""

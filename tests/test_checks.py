@@ -772,6 +772,8 @@ def test_a_workflow_is_read_the_same_however_its_yaml_is_written(rule, lines):
     [*CHECKOUT, "        with:", "          ref: main", f"            # not {HEAD}"],
     [*CHECKOUT, "      - name: |", f"          ref: {HEAD}", "          uses: evil/action@main"],
     [*CHECKOUT, "      - run: |", f"          ref: {HEAD}", "          uses: evil/action@main", "          - self-hosted"],
+    [*CHECKOUT, "      - run: |", "          # Never `gh pr checkout`, or git fetch refs/pull/1/head.", "          make"],
+    [*CHECKOUT, "      - env:", "          HELP: |", "            # contents: write", "            # gh pr checkout 1"],
 ])
 def test_text_that_only_looks_like_a_setting_is_not_one(lines):
     found = {rule for rule in workflow_rules(lines) if rule.startswith("workflow/")}
