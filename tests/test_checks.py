@@ -371,6 +371,33 @@ def test_a_call_in_a_trailing_comment_is_not_flagged(path, line, expected):
     assert set(rules(run(diff(path, [line])))) & {"code/eval", "code/shell"} == expected
 
 
+@pytest.mark.parametrize("path,line,expected", [
+    ("a.js", "/* istanbul ignore next */ eval(p);", ["code/eval"]),
+    ("a.js", " */ eval(p);", ["code/eval"]),
+    ("a.js", " * The end. */ /* And */ /**/eval(p);", ["code/eval"]),
+    ("a.js", "/* Why. */ child_process.exec(p);", ["code/shell"]),
+    ("a.ts", "/** @internal */ const q = `SELECT * FROM users WHERE id = ${id}`;", ["code/sql"]),
+    ("a.go", '/* Why. */ w.Header().Set("Access-Control-Allow-Origin", "*")', ["code/cors-any"]),
+    ("a.js", "/* eval(p) */", []),
+    ("a.js", "/* eval(p) */ f(p);", []),
+    ("a.js", "/* Not */ /* eval(p)", []),
+    ("a.js", "/* Not */ // eval(p)", []),
+    ("a.js", " * eval(p)", []),
+    ("a.py", "    * src/*/eval(p)", []),  # a list in a docstring: Python has no such comments
+])
+def test_code_after_a_block_comment_is_code(path, line, expected):
+    assert [rule for rule in rules(run(diff(path, [line]))) if rule.startswith("code/")] == expected
+
+
+@pytest.mark.parametrize("line,expected", [
+    ("/* */ " * 6_667, [("code/eval", 1)]), ("/*" * 20_000, []), ("* " * 20_000, []), ("/* */" + " " * 40_000 + "/*", []), ("*/" * 20_000, []),
+])
+def test_a_long_line_of_comments_is_read_fast(line, expected):
+    start = time.process_time()
+    assert found([line + " eval(x)"], "app.js") == expected
+    assert time.process_time() - start < 2
+
+
 @pytest.mark.parametrize("line,expected", [
     ("const full = command.replace(/^npm exec (?:-- )?/, 'npx ');", set()),
     (r"if (/^exec(\w+)/.test(name) || /exec (.*)/.test(name)) return;", set()),

@@ -27,6 +27,10 @@ PYTHON = {".py"}
 JAVASCRIPT = {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"}
 SQL_HOSTS = PYTHON | JAVASCRIPT | {".go", ".java", ".kt", ".scala", ".rb", ".php", ".cs", ".rs"}
 DOCS = {".md", ".markdown", ".rst", ".txt", ".adoc"}
+# The `/* */` comments a line starts with, and the end of one from the line above, in the languages that have them:
+# code can follow, as in `/* istanbul ignore next */ eval(x)`.
+_ENDED_COMMENTS = re.compile(r"\s*+(?:\*/|\*.*?\*/)?+(?:\s*/\*.*?\*/)*+")
+_BLOCK_COMMENTS = SQL_HOSTS - PYTHON - {".rb"}
 # A line longer than this was generated (a minified bundle, a data URI), not written: only the
 # secret scan runs on it. The other rules' findings there are noise, and their cost grows with it.
 MAX_LINE = 5000
@@ -78,6 +82,8 @@ def check(files: list[FileDiff], contents: dict[str, str] | None = None, *, go_s
             # The file's text can be a push behind the diff: trim only a line the two agree on.
             if number in starts and lines.get(number) == text:
                 text = text[starts[number]:]
+            if ext in _BLOCK_COMMENTS:
+                text = _ENDED_COMMENTS.sub("", text, count=1)
             if not text.strip() or is_comment(text) or len(text) > MAX_LINE:
                 continue
             if not test:
