@@ -443,6 +443,9 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
     # between the calls of one review); one that reads them all replaces it.
     kept = state if state.said_of == said_of else publish.State()
     partial = incremental and any(f.path not in changed for f in sent)
+    if partial and state.lost:
+        problems.append("An earlier review found more than this comment has room to keep, so some of what the model found is missing here."
+                        + ("" if getattr(gh, "platform", "") == "GitLab" else " Comment `/stratum review` to have it look again."))
     model_summary = large.summary if large and large.synthesized else result.summary if result and result.ran else ""
     model_summary = (kept.model_summary or model_summary) if partial else (model_summary or kept.model_summary)
     matches, mismatch = (result.matches_description, result.mismatch) if result else ("", "")
@@ -519,7 +522,8 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
         base=state.base if keep_head else base,
         unread=state.unread if keep_head else unread + unsent,
         tries=state.tries if keep_head else unread_tries + [0] * len(unsent),
-        findings=saved, cut=len(findings) + len(covered) > publish.MAX_STATE_FINDINGS or bool(state.cut and no_diff),
+        findings=saved, cut=len(findings) + len(covered) > publish.MAX_STATE_FINDINGS or bool((state.cut or state.lost is not False) and no_diff),
+        lost=any(f["source"] == "model" and not f.get("covered") for f in saved[publish.MAX_STATE_FINDINGS:]) or (partial or keep_head) and state.lost,
         # "", so the next run that can ask the model does: it's off, or all that was due is too big to send.
         said_of=said_of if kept is state or (reads and (not partial or result.calls)) else "",
         model_summary=model_summary, matches_description=matches, mismatch=mismatch,
@@ -968,7 +972,7 @@ def excluded(ctx: Context, login: str) -> bool:
 
 def _no_diff(gh: GitHub, files: list[FileDiff], contents: dict[str, str], policy: Policy, state: publish.State) -> list[str]:
     """`not_read` for the summary. `state`: the last review's, which has the findings that stay."""
-    stays = ("Some of what an earlier review found there may be missing, since not all of it could be saved." if state.cut
+    stays = ("Some of what an earlier review found there may be missing, since not all of it could be saved." if state.cut or state.lost is not False
              else "What an earlier review found there stays.")
     return [f"{line} {stays}" for line in not_read(f"{getattr(gh, 'platform', 'GitHub')} sent", files, contents, policy)]
 

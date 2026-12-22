@@ -114,6 +114,9 @@ class State:
     # other checks'.
     findings: list[dict[str, Any]] = field(default_factory=list)
     cut: bool = False  # `findings` isn't all of them: there was no room, or an older release, which saved fewer, wrote it
+    # Some that the model found, and that were shown, have had no room since it last read every file. None: an older
+    # release wrote it, which doesn't say.
+    lost: bool | None = False
     # What the model said of the PR as a whole, as in `Summary`; "" when it hasn't answered. `said_of`: a hash
     # of what it said it of (the title, the description, and the diff of the files it can be sent).
     said_of: str = ""
@@ -153,6 +156,7 @@ class State:
                 base=str(data.get("base") or ""),
                 findings=[f for f in data.get("findings", []) if isinstance(f, dict)],
                 cut=bool(data.get("cut", True)),
+                lost=data["lost"] if isinstance(data.get("lost"), bool) else None,
                 said_of=str(data.get("said_of") or ""),
                 model_summary=str(data.get("model_summary") or ""),
                 matches_description=str(data.get("matches_description") or ""),
@@ -537,7 +541,9 @@ def render_summary(summary: Summary, state: State) -> str:
     body = SUMMARY_MARKER + "\n" + unmarked("\n".join(lines))
     encoded = state.encode()
     while len(body) + len(encoded) > COMMENT_LIMIT and state.findings:
-        state.findings, state.cut = state.findings[: min(len(state.findings), MAX_STATE_FINDINGS) - 1], True
+        state.findings, state.cut = state.findings[:MAX_STATE_FINDINGS], True
+        dropped = state.findings.pop()
+        state.lost = dropped.get("source") == "model" and not dropped.get("covered") or state.lost
         encoded = state.encode()
     return body[: COMMENT_LIMIT - len(encoded) - 1] + "\n" + encoded
 

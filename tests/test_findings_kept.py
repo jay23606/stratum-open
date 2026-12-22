@@ -1036,6 +1036,35 @@ def test_a_comment_with_no_room_for_all_findings_drops_the_other_checks_first():
     assert sum(rule.startswith("model:") for rule in pr.review()[0]) == 45
 
 
+def test_the_summary_says_when_some_of_the_models_findings_had_no_room_until_all_is_read_again():
+    missing = "An earlier review found more than this comment has room to keep, so some of what the model found is missing here."
+    for files, detail in ((20, "The count is 0 on the first run. " * 12), (27, "It's 0 at first.")):  # too long, too many
+        diff, found = divisions(files, detail)
+        pr = PR(diff + new_file("z.txt", "z"))
+        assert len(pr.review(*found)[0]) == len(found) and missing not in pr.gh.issue_comments(7)[-1]["body"]
+        assert saved(pr)[0]["model"] < len(found)
+        for n in range(3):  # CI finishes, then two pushes elsewhere
+            kept = len(pr.review()[0])
+            assert kept < len(found) and missing + " Comment `/stratum review`" in pr.gh.issue_comments(7)[-1]["body"]
+            pr.push(diff + new_file("z.txt", f"z{n}") + unsent("y.py"), "z.txt", "y.py")
+            assert pr.review() and "Some of what an earlier review found there may be missing" in pr.gh.issue_comments(7)[-1]["body"]
+            pr.push(diff + new_file("z.txt", f"z{n}{n}"), "z.txt", "y.py")
+        assert len(pr.review(*found, full=True)[0]) == len(found) and missing not in pr.gh.issue_comments(7)[-1]["body"]
+        pr.push(few := new_file("app/a00.py", "x = 1") + new_file("z.txt", "z"), *(f["file"] for f in found))
+        pr.review(full=True)
+        pr.push(few + new_file("c.txt", "c"), "c.txt")
+        assert pr.review() == ([], READY, "success") and missing not in pr.gh.issue_comments(7)[-1]["body"]
+
+
+def test_nothing_is_called_missing_when_only_what_the_checks_find_again_had_no_room():
+    code = new_file("app/a.py", "def pack():", *shells(publish.MAX_STATE_FINDINGS))
+    pr = PR(code + new_file("z.txt", "z"))
+    first = pr.review()
+    assert saved(pr)[1]
+    pr.push(code + new_file("z.txt", "zz"), "z.txt")
+    assert pr.review() == first and "missing" not in pr.gh.issue_comments(7)[-1]["body"]
+
+
 @pytest.mark.parametrize("others, found, kept", [
     (new_file("app/a.py", "def pack():", *shells(publish.MAX_STATE_FINDINGS - 1)), [], None),  # too long for the comment
     (*divisions(27, "It's 0 at first."), {"model": publish.MAX_STATE_FINDINGS}),  # too many
