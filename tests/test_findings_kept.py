@@ -156,6 +156,22 @@ SHELL = ["def pack(name):", '    subprocess.run("tar xf " + name, shell=True)', 
 COVERED = "Covered by another finding on the same lines."
 
 
+@pytest.mark.parametrize("after", [
+    "diff --git a/app/a.py b/app/a.py\ndeleted file mode 100644\n--- a/app/a.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-x = 0\n",
+    "diff --git a/app/a.py b/app/a.py\nnew file mode 100644\nindex 0000000..e69de29\n",
+    "diff --git a/app/a.py b/app/a.py\nold mode 100644\nnew mode 100755\n",
+], ids=["deleted", "emptied", "mode"])
+def test_a_finding_about_a_whole_file_goes_once_nothing_of_the_file_is_left_to_read(after):
+    other = new_file("app/b.py", "y = 2")
+    pr = PR(new_file("app/a.py", "x = 1") + other)
+    first = pr.review(said("", "Nothing closes the socket", "critical"))
+    assert first == (["model:nothing-closes-the-socket"], "triage: needs work", "failure")
+    pr.push(new_file("app/a.py", "x = 1") + other + new_file("c.txt", "c"), "c.txt")
+    assert pr.review() == first
+    pr.push(after + other, "app/a.py", "c.txt")
+    assert pr.review() == ([], READY, "success")
+
+
 def test_a_finding_that_takes_the_place_of_the_last_reviews_closes_its_thread():
     lines = ["def total(prices, seats):", "    first = prices.get(seats)", "    return first * seats"]
     pr = PR(new_file("app/a.py", *lines))
