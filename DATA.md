@@ -21,9 +21,10 @@ and whether there was room for all of them, the model's included), of what the m
 PR as a whole
 (its summary, whether the change matches its description, and if not, why, with
 a hash of the title, description and diff it said it about),
-of what a maintainer ignored, and of the paths of any files the model hasn't
+of what a maintainer ignored, of the paths of any files the model hasn't
 read yet, each with how many reviews of the commit got no usable answer for
-it. That's how the next push reviews only what changed, plus those files (or
+it, and of the paths of those past the review's size limit (as many as fit, and
+how many more there are), which the summary goes on naming. That's how the next push reviews only what changed, plus those files (or
 everything, once the base branch is another one), how
 sorting an unchanged PR again keeps the model's verdict, how an edited title or
 description has the model read the PR again (when no file is due to be read

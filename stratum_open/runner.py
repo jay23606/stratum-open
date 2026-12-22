@@ -372,6 +372,10 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
         left = engine.unread | (set(state.unread) - read - set(packed.omitted if packed else []))
     by_path = {f.path: f for f in files}
     unread = sorted(p for p in left if p in by_path and sendable(by_path[p], policy.ignored))
+    # A file past the size limit isn't sent again until it changes, so the summary goes on naming it.
+    rest = {p for p, f in by_path.items() if p not in read and p not in left and sendable(f, policy.ignored)}
+    omitted = [p for p in dict.fromkeys(state.omitted + (packed.omitted if packed else [])) if p in rest]
+    omitted_more = min(state.omitted_more, len(rest) - len(omitted)) if incremental else 0
     # A file not sent this time keeps its count; one whose call failed some other way, too.
     unread_tries = [counted.get(p, tries.get(p, 0)) for p in unread]
     stopped = [p for p, n in zip(unread, unread_tries) if n >= MAX_UNUSABLE_TRIES] if ctx.model is not None else []
@@ -459,7 +463,7 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
     )
 
     coverage = _large_coverage(large) + _coverage(result, incremental, changed - retried if changed is not None else None, state.head, files,
-                                                 contents or {}, retried & read, engine.unread, policy=policy) + engine.check_notes
+                                                 contents or {}, retried & read, engine.unread, policy=policy, omitted=omitted, omitted_more=omitted_more) + engine.check_notes
     if instructions:
         coverage.append(instructions)
     if logic:
@@ -516,12 +520,16 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
               if f.no_diff and not policy.ignored(f.path) and extension(f.path) not in BINARY_EXTENSIONS]
     while unsent and len(json.dumps(unread + unsent)) > MAX_UNREAD_BYTES:
         unsent = unsent[:len(unsent) // 2]
+    named = omitted
+    while named and len(json.dumps(unread + unsent + named)) > MAX_UNREAD_BYTES:
+        named = named[:len(named) // 2]
     new_state = publish.State(
         head=state.head if keep_head else head,
         reviewed=head if retry else state.reviewed,
         base=state.base if keep_head else base,
         unread=state.unread if keep_head else unread + unsent,
         tries=state.tries if keep_head else unread_tries + [0] * len(unsent),
+        omitted=named, omitted_more=omitted_more + len(omitted) - len(named),
         findings=saved, cut=len(findings) + len(covered) > publish.MAX_STATE_FINDINGS or bool((state.cut or state.lost is not False) and no_diff),
         lost=any(f["source"] == "model" and not f.get("covered") for f in saved[publish.MAX_STATE_FINDINGS:]) or (partial or keep_head) and state.lost,
         # "", so the next run that can ask the model does: it's off, or all that was due is too big to send.
@@ -997,12 +1005,14 @@ def not_read(who: str, files: list[FileDiff], contents: dict[str, str], policy: 
 
 def _coverage(result: ReviewResult | None, incremental: bool, changed: set[str] | None, previous_head: str, files: list[FileDiff],
               contents: dict[str, str], read_again: set[str] = frozenset(), unread: set[str] = frozenset(),
-              policy: Policy | None = None) -> list[str]:
+              policy: Policy | None = None, omitted: list[str] | None = None, omitted_more: int = 0) -> list[str]:
     """`changed`: the files changed since `previous_head`; `contents`: the
     files' text, for what the checks couldn't read; `read_again`: the ones the
     last review couldn't read that the model read this time; `unread`: the
     ones whose call failed or was cut off this time; `policy`: for the checks
-    that run only when it says so."""
+    that run only when it says so; `omitted`: the files past the size limit in
+    this review and the ones before it (this one's alone when not given), and
+    `omitted_more`: about how many more there are."""
     from stratum_open.checks import actionlint, bandit, moved_in, ruff, shellcheck
 
     lines = []
@@ -1031,7 +1041,8 @@ def _coverage(result: ReviewResult | None, incremental: bool, changed: set[str] 
             elif not all(str(c.get("error") or "").startswith("Stratum hit a bug") for c in result.calls):
                 # A bug of ours is said in the review's problems; "didn't answer" would dress it up as an outage.
                 lines.append(f"Stratum sent the model {sent}, but it didn't answer, so they weren't reviewed.")
-        lines += not_sent(packed.clipped, packed.omitted)
+        omitted = packed.omitted if omitted is None else omitted
+    lines += not_sent(result.packed.clipped if result and result.packed else [], omitted or [], omitted_more)
     lines.append(f"The checks ran on {'the' if len(files) == 1 else 'all'} {_files(len(files))} changed.")
     moved = [f.path for f in files if moved_in(f) and f.path in contents]
     unchecked = sum(unreadable(f, policy or Policy()) and f.path not in moved for f in files)
@@ -1050,14 +1061,16 @@ def _coverage(result: ReviewResult | None, incremental: bool, changed: set[str] 
     return lines
 
 
-def not_sent(clipped: list[str], omitted: list[str]) -> list[str]:
-    """The lines for the files the size limit kept from the model, in part or whole."""
+def not_sent(clipped: list[str], omitted: list[str], more: int = 0) -> list[str]:
+    """The lines for the files the size limit kept from the model, in part or
+    whole, and for about `more` that there was no room to remember by name."""
     lines = []
     if clipped:
         lines.append("Read in part (too big for one call): " + ", ".join(in_code(p) for p in clipped[:10])
                      + (f" and {len(clipped) - 10} more" if len(clipped) > 10 else ""))
-    if omitted:
-        lines.append(f"Not read by the model ({_files(len(omitted))} past the review's size limit): " + ", ".join(in_code(p) for p in omitted[:10]))
+    if omitted or more:
+        lines.append(f"Not read by the model ({'about ' if more else ''}{_files(len(omitted) + more)} past the review's size limit)"
+                     + (": " + ", ".join(in_code(p) for p in omitted[:10]) if omitted else ""))
     return lines
 
 

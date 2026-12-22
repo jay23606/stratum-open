@@ -13,6 +13,7 @@ import pytest
 import requests
 from fakes import FakeGitHub, FakeModel
 
+from stratum_open import runner
 from stratum_open.checks import PackageInfo, PackageLookup, bandit, dependencies, run_checks
 from stratum_open.diff import WITHHELD, parse_diff
 from stratum_open.engine import PATH_RULES
@@ -72,6 +73,9 @@ class PR:
             comment["in_reply_to_id"] = self.gh.threads[[title for title, _ in self.threads()].index(reply_to)]["comments"][0]["id"]
             event, payload = "pull_request_review_comment", {"pull_request": {"number": 7}}
         commands.handle(self.ctx(), event, {"action": "created", "comment": comment, **payload})
+
+    def state(self):
+        return publish.State.decode(self.gh.issue_comments(7)[-1]["body"])
 
     def ignore_midway(self, rule, fingerprint=None):
         """A rule or a finding ignored during the next review, once the engine is done."""
@@ -655,7 +659,7 @@ def renamed(old, path, *lines):
 
 def ids(pr):
     """The findings, and the open comments, by fingerprint."""
-    state = publish.State.decode(pr.gh.issue_comments(7)[-1]["body"])
+    state = pr.state()
     return {f["fingerprint"] for f in state.findings if not f.get("covered")}, {publish.thread_fingerprint(t, BOT) for t in pr.gh.threads if publish.is_open(t, BOT)}
 
 
@@ -676,7 +680,7 @@ def test_a_finding_and_its_comment_stay_when_the_file_moves(how):
         pr.comment("/stratum ignore some/rule")
     for _ in range(2):
         assert pr.review(full=how == "/stratum review") == first and pr.threads() == OPEN
-        assert {f["path"] for f in publish.State.decode(pr.gh.issue_comments(7)[-1]["body"]).findings} == {"app/core/a.py"}
+        assert {f["path"] for f in pr.state().findings} == {"app/core/a.py"}
         assert len(ids(pr)[0]) == 2 and ids(pr)[0] == ids(pr)[1]
     assert pr.review({**DIVISION, "file": "app/core/a.py"}, full=True) == first and pr.threads() == OPEN  # the model says it again
     pr.push(new_file("app/core/a.py", *TOTAL[:4], SHELL[0]), "app/core/a.py")
@@ -696,7 +700,7 @@ def test_a_finding_about_a_whole_file_moves_with_it():
     first = pr.review(said("", "Nothing closes the socket", "critical"))
     pr.push(renamed("app/a.py", "app/b.py", "x = 1"), "app/a.py", "app/b.py")
     assert pr.review(retry=False) == first  # no model reads it, as when it's down
-    assert publish.State.decode(pr.gh.issue_comments(7)[-1]["body"]).findings[0]["path"] == "app/b.py"
+    assert pr.state().findings[0]["path"] == "app/b.py"
 
 
 def test_a_finding_on_long_code_moves_with_its_file():
@@ -739,7 +743,7 @@ def test_a_moved_finding_goes_to_the_file_it_was_in():
     pr.review({**DIVISION, "file": old[0]})
     pr.push("".join(new_file(path, *TOTAL) for path in new), *old, *new)
     assert pr.review()[0] == ["model:division-by-zero"]
-    assert publish.State.decode(pr.gh.issue_comments(7)[-1]["body"]).findings[0]["path"] == "core/pay/total.py"
+    assert pr.state().findings[0]["path"] == "core/pay/total.py"
 
 
 def test_a_finding_on_a_file_that_left_the_pr_doesnt_go_to_one_that_was_there():
@@ -1003,6 +1007,41 @@ def test_a_finding_kept_for_a_file_nobody_can_read_can_be_ignored():
 
 def shells(count):
     return [f'    subprocess.run("tar xf " + name{n}, shell=True)' for n in range(count)]
+
+
+def test_the_summary_names_the_files_past_the_size_limit_until_they_are_read():
+    def named(pr):
+        [line] = [x for x in pr.gh.issue_comments(7)[-1]["body"].split("\n") if x.startswith("- Not read by the model (")] or [""]
+        return line.partition("(")[2].partition(" past")[0], re.findall("`(.*?)`", line)
+
+    code = {f"app/m{n}.py": new_file(f"app/m{n}.py", *(f"def step_{n}_{i}(rows, total): return total + {i}" for i in range(150))) for n in range(5)}
+    pr = PR("".join(code.values()) + new_file("z.txt", "z"), "review:\n  profile: small\n  context_tokens: 8000\n  max_chunks: 2\n")
+    for _ in range(3):  # then CI finishes, twice
+        pr.review()
+        assert named(pr) == ("4 files", ["app/m2.py", "app/m3.py", "app/m4.py", "z.txt"])
+    pr.push("".join(code.values()) + new_file("z.txt", "zz"), "z.txt")
+    pr.review()
+    assert named(pr) == ("3 files", ["app/m2.py", "app/m3.py", "app/m4.py"])
+    code["app/m3.py"] = code["app/m3.py"].replace("total + 7", "total - 7")  # it's read now, and another leaves the PR
+    del code["app/m2.py"]
+    pr.push("".join(code.values()) + new_file("z.txt", "zz"), "app/m2.py", "app/m3.py")
+    pr.review()
+    assert named(pr) == ("1 file", ["app/m4.py"])
+    pr.push(code["app/m4.py"], "app/m0.py", "app/m1.py", "app/m3.py", "z.txt")
+    pr.review(full=True)
+    assert named(pr) == ("", [])
+
+
+def test_a_long_list_of_files_past_the_size_limit_stays_within_its_room():
+    pr = PR("".join(new_file(f"app/{'long' * 20}/m{n:03}.py", *(f"def step_{n}_{i}(rows, total): return total + {i}" for i in range(9))) for n in range(300)),
+            "review:\n  profile: small\n  context_tokens: 8000\n  max_chunks: 1\n")
+    pr.review()
+    count = len(pr.state().omitted) + pr.state().omitted_more
+    assert 250 < count < 300 and f"Not read by the model ({count} files past" in pr.gh.issue_comments(7)[-1]["body"]
+    for _ in range(2):
+        pr.review()
+        assert f"Not read by the model (about {count} files past" in pr.gh.issue_comments(7)[-1]["body"]
+        assert 0 < len(json.dumps(pr.state().omitted)) <= runner.MAX_UNREAD_BYTES
 
 
 def divisions(files, detail):
