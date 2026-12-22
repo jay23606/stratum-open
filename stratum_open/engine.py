@@ -335,7 +335,7 @@ def carry(prior: list[dict], files: list[FileDiff], current: set[str], reviewed_
         elif file.path in reviewed_now:
             gone[fp] = "Resolved: the model no longer finds this after the latest changes."
             continue
-        elif file.status == "deleted" or not file.hunks:  # no model is ever sent it to say so
+        elif not sendable(file):  # no model is ever sent it to say so
             gone[fp] = "Resolved: the PR deletes this file, or no longer changes its content."
             continue
         carried.append(finding)

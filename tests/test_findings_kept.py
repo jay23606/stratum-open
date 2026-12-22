@@ -164,7 +164,8 @@ COVERED = "Covered by another finding on the same lines."
     "diff --git a/app/a.py b/app/a.py\ndeleted file mode 100644\n--- a/app/a.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-x = 0\n",
     "diff --git a/app/a.py b/app/a.py\nnew file mode 100644\nindex 0000000..e69de29\n",
     "diff --git a/app/a.py b/app/a.py\nold mode 100644\nnew mode 100755\n",
-], ids=["deleted", "emptied", "mode"])
+    "diff --git a/app/a.py b/app/a.py\nnew file mode 160000\n--- /dev/null\n+++ b/app/a.py\n@@ -0,0 +1 @@\n+Subproject commit 1234567\n",
+], ids=["deleted", "emptied", "mode", "submodule"])
 def test_a_finding_about_a_whole_file_goes_once_nothing_of_the_file_is_left_to_read(after):
     other = new_file("app/b.py", "y = 2")
     pr = PR(new_file("app/a.py", "x = 1") + other)
