@@ -104,10 +104,10 @@ def test_a_name_or_a_bit_of_code_in_quotes_is_not_a_secret(path, line):
 
 def test_a_long_run_of_spaces_after_a_secrets_name_is_read_once():
     lines = ["token: a" + " " * 40_000 + "b", "token: str" + " " * 40_000 + "= '9f8e7d6c5b4a3210'",
-             "token: &'a" + " " * 40_000 + "b", "token" + " " * 40_000 + "string", "token:`" * 6_000, "token=`a1b2c3d4` " * 2_500]
+             "token: &'a" + " " * 40_000 + "b", "token" + " " * 40_000 + "string", "token:`" * 6_000, "token=`fake1b2c3d4` " * 15_000]
     start = time.process_time()
     assert found(lines, "docs/notes.md") == [("code/secret", 2)]
-    assert found(lines, "src/notes.js") == [("code/secret", 2), ("code/secret", 6)]
+    assert found(lines, "src/notes.js") == [("code/secret", 2)]
     assert time.process_time() - start < 2
 
 

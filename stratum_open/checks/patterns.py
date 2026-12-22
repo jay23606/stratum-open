@@ -165,6 +165,7 @@ _ASSIGNED = re.compile(
 )
 # Where backticks hold a string. Elsewhere, and in a comment, they hold a command, a name or a bit of code, and in Go
 # often a field's name (`aws_secret_access_key`), so one that's only words isn't a secret at any length.
+# A line that was generated isn't read for them: finding out for each whether it's code takes quadratic time.
 _BACKTICKS = JAVASCRIPT | {".go"}
 _PLACEHOLDER = re.compile(
     r"(?i)change[_-]?me|example|dummy|test|sample|placeholder|your|fake|redacted|xxx|\*{3}|\.{3}|[<>]|\$\{|\{\{|%\(|%s|^\$"
@@ -190,8 +191,8 @@ def _secrets(path: str, number: int, text: str, lines: dict[int, str], test: boo
     ext, kind = extension(path), _token_kind(text) or _private_key(number, text, lines)
     if kind is None and not test and not _ENV_LOOKUP.search(text):
         for match in _ASSIGNED.finditer(text):
-            if match.group("q") == "`" and (ext not in _BACKTICKS or _WORDY.fullmatch(match.group("value"))
-                                            or is_comment(text) or not _is_code(text, match.start("q"), ext)):
+            if match.group("q") == "`" and (ext not in _BACKTICKS or len(text) > MAX_LINE or is_comment(text)
+                                            or _WORDY.fullmatch(match.group("value")) or not _is_code(text, match.start("q"), ext)):
                 continue
             if _real_value(match.group("value")) and _fixed(match.group("value"), match.group("q"), path):
                 kind = f"a hard-coded {_secret_word(match.group('name'))}"
