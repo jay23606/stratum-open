@@ -1,3 +1,4 @@
+import difflib
 import sys
 import time
 from dataclasses import replace
@@ -372,6 +373,82 @@ def test_a_package_uv_takes_from_git_or_a_url_is_new_but_not_looked_up(source):
     assert new_names(text) == [("pypi", "acme-core", 6, False)]
     lookup = FakeLookup({"acme-core": PackageInfo(exists=False)})
     assert rules(check(text, lookup=lookup)) == ["deps/new"] and lookup.asked == []
+
+
+def changed(path, before, after):
+    """git's diff of a file from `before` to `after`, and the file's content now."""
+    lines = difflib.unified_diff(before.splitlines(True), after.splitlines(True), f"a/{path}", f"b/{path}")
+    return f"diff --git a/{path} b/{path}\n" + "".join(lines), {path: after}
+
+
+NPM = '{\n  "dependencies": {\n    "flask": "^4.17.21"\n  }\n}\n'
+UV = '[project]\nname = "app"\ndependencies = [\n  "flask",\n]\n# a\n# b\n# c\n# d\n'
+POETRY = '[tool.poetry.dependencies]\nflask = "^3.0"\n'
+CARGO = '[dependencies]\nflask = "1.0"\n'
+OWN = '[dependencies.flask]\nversion = "1.0"\n'
+
+
+@pytest.mark.parametrize("path,before,after,line", [
+    ("package.json", NPM, NPM.replace("^4.17.21", "github:evil/flask"), 3),
+    ("package.json", NPM, NPM.replace("^4.17.21", "https://evil.example/flask.tgz"), 3),
+    ("package.json", NPM.replace(': "^', ':\n"^'), NPM.replace(': "^4.17.21"', ':\n"evil/flask"'), 4),
+    ("package.json", NPM, NPM.replace("  }\n}", '  },\n  "devDependencies": {"flask": "evil/flask"}\n}'), 5),
+    ("requirements.txt", "flask==3.0\n", "flask @ git+https://github.com/evil/flask\n", 1),
+    ("pyproject.toml", UV, UV.replace('"flask"', '"flask @ git+https://github.com/evil/flask"'), 4),
+    ("pyproject.toml", UV, UV + '[tool.uv.sources]\nflask = { git = "https://github.com/evil/flask" }\n', 11),
+    ("pyproject.toml", UV, UV + '[tool.uv.sources]\nflask = { "url" = "https://evil.example/flask.whl", marker = "sys_platform == \'linux\'" }\n', 11),
+    ("pyproject.toml", UV, UV + '[tool.uv.sources]\nflask = [\n  { index = "pypi", extra = "a" },\n  { git = "https://github.com/evil/flask", extra = "b" },\n]\n', 13),
+    ("pyproject.toml", UV, UV + '[tool.uv.sources.flask]\nrev = "x"\ngit = "https://github.com/evil/flask"\n', 12),
+    ("pyproject.toml", POETRY, POETRY.replace('"^3.0"', '{ git = "https://github.com/evil/flask" }'), 2),
+    ("pyproject.toml", POETRY, POETRY.replace('"^3.0"', '[\n  { version = "^3.0", python = "<3.12" },\n  { git = "https://github.com/evil/flask", python = ">=3.12" },\n]'), 4),
+    ("pyproject.toml", "[tool.poetry.dependencies.flask]\nextras = []\n", '[tool.poetry.dependencies.flask]\nextras = []\ngit = "https://github.com/evil/flask"\n', 3),
+    ("Cargo.toml", CARGO, CARGO.replace('"1.0"', '{ git = "https://github.com/evil/flask" }'), 2),
+    ("Cargo.toml", OWN, OWN + 'git = "https://github.com/evil/flask"\n', 3),
+    ("Cargo.toml", '[dependencies]\nflask.version = "1.0"\n', '[dependencies]\nflask.version = "1.0"\nflask.git = "https://github.com/evil/flask"\n', 3),
+])
+def test_a_dependency_that_moves_to_git_or_a_url_is_reported_where_it_says_so(path, before, after, line):
+    text, contents = changed(path, before, after)
+    lookup = FakeLookup({"flask": PackageInfo(exists=False)})
+    (finding,) = check(text, lookup=lookup, contents=contents)
+    assert (finding.rule, finding.title, finding.line_start) == ("deps/new", "New source for `flask`", line)
+    assert "from a git repository or URL" in finding.detail and finding.needs_human and lookup.asked == []
+
+
+@pytest.mark.parametrize("path,before,after", [
+    ("package.json", NPM.replace("^4.17.21", "me/flask#v1"), NPM.replace("^4.17.21", "github:me/flask#v2")),
+    ("package.json", NPM.replace("^4.17.21", "me/flask#v1"), '{"devDependencies": {"flask": "me/flask#v1"}}\n'),
+    ("package.json", NPM.replace("^4.17.21", "me/flask#v1"), NPM),
+    ("requirements.txt", "flask @ git+https://github.com/me/flask@v1\n", "Flask @ git+https://github.com/me/flask@v2\n"),
+    ("pyproject.toml", UV.replace('"flask"', '"flask @ git+https://github.com/me/flask"'), UV + '[tool.uv.sources]\nflask = { git = "https://github.com/me/flask" }\n'),
+    ("pyproject.toml", UV + '[tool.uv.sources]\nflask = { git = "https://github.com/me/flask" }\n', UV + '[tool.uv.sources.flask]\ngit = "https://github.com/me/flask"\n'),
+    ("pyproject.toml", POETRY.replace('"^3.0"', '{ git = "https://github.com/me/flask" }'), '[tool.poetry.dependencies.flask]\ngit = "https://github.com/me/flask"\n'),
+    ("Cargo.toml", '[dependencies.flask]\n# a\n# b\n# c\n# d\ngit = "https://github.com/me/flask"\n', '[dependencies.flask]\n# a\n# b\n# c\n# d\ngit = "https://github.com/me/flask.git"\n'),
+    ("Cargo.toml", CARGO, CARGO.replace('"1.0"', '{ path = "../flask" }')),
+])
+def test_a_dependency_that_came_from_git_or_a_url_before_has_no_new_source(path, before, after):
+    text, contents = changed(path, before, after)
+    assert new_names(text, contents) == []
+
+
+def test_a_dependency_that_moves_to_another_file_and_to_git_is_reported():
+    text = diff("requirements.txt", [], removed=["flask==3.0"]) + diff("pyproject.toml", ['    "flask @ git+https://github.com/evil/flask",'], context=UV_MEMBER)
+    assert [finding.title for finding in check(text)] == ["New source for `flask`"]
+    same = text.replace("flask==3.0", "flask @ git+https://github.com/evil/flask")
+    assert check(same) == []
+    # A file that wasn't a manifest before says nothing of where the project took it from.
+    moved_in = "diff --git a/docs/flask.txt b/requirements.txt\nsimilarity index 100%\nrename from docs/flask.txt\nrename to requirements.txt\n"
+    (finding,) = check(diff("dev-requirements.txt", [], removed=["flask==3.0"]) + moved_in, contents={"requirements.txt": "flask @ git+https://github.com/evil/flask\n"})
+    assert (finding.title, finding.path) == ("New source for `flask`", "requirements.txt")
+
+
+@pytest.mark.parametrize("path,lines,own,other", [
+    ("pyproject.toml", [*UV.splitlines(), "[tool.uv.sources]", 'flask = { git = "https://github.com/evil/flask", marker = "sys_platform == \'linux\'" }'], 4, 11),
+    ("pyproject.toml", ["[tool.poetry.dependencies]", 'flask = [{ version = "^3.0", python = "<3.12" }, { git = "https://github.com/evil/flask", python = ">=3.12" }]'], 2, 2),
+    ("package.json", ['{"dependencies": {"flask": "^4.17.21"},', '"devDependencies": {"flask": "evil/flask"}}'], 1, 2),
+])
+def test_a_new_package_that_comes_from_both_its_registry_and_git_is_said_to(path, lines, own, other):
+    found = check(diff(path, lines, new=True), lookup=FakeLookup({"flask": PackageInfo(exists=True)}))
+    assert [(finding.title, finding.line_start) for finding in found] == [("New dependency: `flask`", own), ("New source for `flask`", other)]
 
 
 def test_a_requirement_from_a_file_url_is_local():

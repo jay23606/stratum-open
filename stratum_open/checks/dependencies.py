@@ -3,14 +3,16 @@
 A dependency is new when its name is on an added line of a manifest, and on
 no removed line of any manifest of the same ecosystem nor on another line of
 the same file. So bumping a version, or moving a package between sections or
-files, doesn't count. Packages from a local path or a workspace aren't
-third-party and aren't reported; that includes a `file:` URL, a package
-`[tool.uv.sources]` takes from the workspace or a path in every install (not
-one with a `marker`, an `extra` or a `group`), and a pyproject.toml
-requirement that names the project itself (to pull in its own extras),
-except in `[build-system] requires`. Ones from git, a URL or JSR are reported,
-but get no registry or look-alike checks. Go's `// indirect` requirements
-are left out: they come with another module.
+files, doesn't count. One that came from a registry or a path and now comes
+from git or a URL does, on the line that says so.
+
+Packages from a local path or a workspace aren't third-party and aren't
+reported; that includes a `file:` URL, a package `[tool.uv.sources]` takes
+from the workspace or a path in every install (not one with a `marker`, an
+`extra` or a `group`), and a pyproject.toml requirement that names the project
+itself (to pull in its own extras), except in `[build-system] requires`. Ones
+from git, a URL or JSR are reported, but get no registry or look-alike checks.
+Go's `// indirect` requirements are left out: they come with another module.
 
 Manifests are read line by line, so a line's section is known only when the
 diff (or the file's full content, from `contents`) shows the section's
@@ -64,7 +66,7 @@ from urllib.parse import quote
 import requests
 
 from stratum_open import __version__
-from stratum_open.checks.common import basename, checked_lines, view
+from stratum_open.checks.common import basename, checked_lines, moved_in, view
 from stratum_open.checks.popular import BY_ECOSYSTEM, ESTABLISHED, KNOWN
 from stratum_open.diff import FileDiff
 from stratum_open.findings import SEVERITIES, Finding
@@ -93,6 +95,7 @@ class Dependency:
     path: str
     line: int
     from_registry: bool = True  # False for git or URL sources
+    moved: bool = False  # not new, or not only: the PR takes it from git or a URL, and it didn't come from one
 
     @property
     def key(self) -> str:
@@ -241,14 +244,18 @@ def _finding(dep: Dependency, rule: str, title: str, detail: str, suggestion: st
 
 def _new(dep: Dependency, policy: Policy) -> Finding:
     where = REGISTRY_NAMES[dep.ecosystem] if dep.from_registry else "a git repository or URL, or another registry"
+    title = f"New dependency: `{dep.name}`"
     detail = (
         f"This PR adds `{dep.name}` (from {where}) as a dependency. Every new package is someone else's "
         "code running in this project, and its own dependencies come with it."
     )
+    if dep.moved:
+        title = f"New source for `{dep.name}`"
+        detail = f"This PR takes `{dep.name}` from {where}, and it didn't come from one before. What's installed under that name can now be someone else's code."
     if not dep.from_registry:
         detail += " Code from git or a URL isn't checked by any registry and can change without a new version."
     return _finding(
-        dep, "deps/new", f"New dependency: `{dep.name}`", detail,
+        dep, "deps/new", title, detail,
         "Check it's needed, maintained, and published by someone you trust.",
         "low", policy.always_human.new_dependencies, 1.0,
     )
@@ -398,13 +405,35 @@ def scope(path: str) -> frozenset[str]:
 _GO_MAJOR = re.compile(r"[/.]v\d+$")
 
 
+def _old_view(file: FileDiff, contents: dict[str, str] | None) -> list[tuple[int, str]]:
+    """The file's old side as `view` gives the new one: all of it when its content now is known, by undoing the diff."""
+    if (contents or {}).get(file.path) is None:
+        return [(line.old, line.text) for hunk in file.hunks for line in hunk.lines if line.old]
+    shown = file.new_side()
+    old = [(number, text) for number, text in view(file, contents) if number not in shown]
+    for hunk in file.hunks:
+        above = hunk.new_start - any(line.new for line in hunk.lines)  # a removed line goes after the last one that stays
+        for line in hunk.lines:
+            above = line.new or above
+            if line.old:
+                old.append((above, line.text))
+    return [(number, text) for number, (_, text) in enumerate(sorted(old, key=lambda line: line[0]), start=1)]
+
+
 def find_new(files: list[FileDiff], contents: dict[str, str] | None = None) -> list[Dependency]:
-    """A file renamed to a manifest from a path that wasn't one of its kind
-    (`examples/deps.txt` to `requirements.txt`) counts every line as added."""
+    """The packages that are new, and those that now come from git or a URL
+    and didn't. A file renamed to a manifest from a path that wasn't one of
+    its kind (`examples/deps.txt` to `requirements.txt`) counts every line as
+    added."""
     manifests = [(file, kind) for file in files if (kind := manifest_kind(file.path)) and not file.binary]
     removed: dict[str, set[str]] = {}
+    remote: dict[str, set[str]] = {}  # the names that came from git or a URL before
     for file, kind in manifests:
         ecosystem = _ECOSYSTEM[kind]
+        before = [] if moved_in(file, scope) else [(number, _unescaped(text)) for number, text in _old_view(file, contents)]
+        remote.setdefault(ecosystem, set()).update(
+            normalise(name, ecosystem) for _, name, source, *_ in _SCANNERS[kind](before) if source in ("remote", "origin")
+        )
         removed.setdefault(ecosystem, set()).update(
             normalise(name, ecosystem) for text in file.removed() for name in _loose_names(kind, _unescaped(text))
         )
@@ -414,23 +443,27 @@ def find_new(files: list[FileDiff], contents: dict[str, str] | None = None) -> l
         ecosystem = _ECOSYSTEM[kind]
         added = {number for number, _ in checked_lines(file, contents, scope)}
         entries = _SCANNERS[kind]([(number, _unescaped(text)) for number, text in view(file, contents)])
-        elsewhere = {normalise(name, ecosystem) for number, name, *_ in entries if number not in added}
-        seen: set[str] = set()
+        elsewhere = {normalise(name, ecosystem) for number, name, source, *_ in entries if number not in added and source != "origin"}
+        seen: set[tuple[str, bool]] = set()
         for number, name, source, *_ in entries:
             key = normalise(name, ecosystem)
-            if number not in added or source == "local" or key in seen:
+            if number not in added or source == "local" or (key, source == "registry") in seen:
                 continue
-            seen.add(key)
-            if key in removed[ecosystem] or key in elsewhere or (kind == "go" and _GO_MAJOR.sub("", key) in removed_modules):
+            moved = (source == "origin" or key in removed[ecosystem] or key in elsewhere or (key, True) in seen
+                     or (kind == "go" and _GO_MAJOR.sub("", key) in removed_modules))
+            if moved and (source == "registry" or key in remote[ecosystem]):
                 continue
-            found.append(Dependency(name, ecosystem, file.path, number, from_registry=source == "registry"))
+            seen.add((key, source == "registry"))
+            found.append(Dependency(name, ecosystem, file.path, number, from_registry=source == "registry", moved=moved))
     return found
 
 
 # Each scanner returns (line, name, source, version's line, version's text) for
 # every dependency it can see, added or not. source: "registry", "remote" (git
 # or URL) or "local". The text is the key and value, the requirement, or in
-# package.json the value alone, that gives the version.
+# package.json the value alone, that gives the version. A line that can stand
+# apart from the package's own and takes it from git or a URL, in some installs
+# or in all, comes after it with "origin" as the source.
 Entry = tuple[int, str, str, int, str]
 # One alternative per quote, with the backslash kept out of the plain-character class, so a
 # backslash is consumed one way only: the ambiguous form backtracks exponentially on long lines.
@@ -522,8 +555,14 @@ def _dotted(name: str) -> str:
 
 
 def _bare(text: str) -> str:
-    """TOML with its strings emptied and its comments cut, so that only keys and brackets are left."""
-    return _COMMENT_OR_STRING.sub(lambda match: "" if match.group().startswith("#") else '""', text)
+    """TOML with its strings emptied and its comments cut, so that only keys and brackets are left. A key between quotes
+    loses them: `"git" = ` is `git = `."""
+    def bare(match: re.Match) -> str:
+        if match[0].startswith("#"):
+            return ""
+        return match[0][1:-1] if match[0][1:-1].isalpha() and _EQUALS.match(text, match.end()) else '""'
+
+    return _COMMENT_OR_STRING.sub(bare, text)
 
 
 def _toml_depth(text: str) -> tuple[int, str]:
@@ -603,21 +642,22 @@ _DEPS_KEY = re.compile(
 _HIDDEN_DEPS_KEY = re.compile(r"(?:dev-)?dependencies|requires|optional-dependencies\.[^.]+")
 # The package's name can have dots: `"ruamel.yaml"`.
 _POETRY_PACKAGE = re.compile(r"tool\.poetry\.(?:dependencies|dev-dependencies|group\.[^.]+\.dependencies)\.(.+)")
+_REMOTE_KEY = re.compile(r"(?:^|[,{])\s*(?:git|url)\s*=")
 
 
 def _scan_pyproject(lines: list[tuple[int, str]]) -> list[Entry]:
     entries = []
     build: set[int] = set()  # indexes in entries of `[build-system] requires` items
-    uv: dict[str, list[str]] = {}  # each package in [tool.uv.sources], which may come after the dependency, and its lines there
+    uv: dict[str, list[tuple[int, str]]] = {}  # each package in [tool.uv.sources], which may come after the dependency, and its lines there
     project: str | None = None
-    poetry: dict[int, list[str]] = {}  # index in entries of each Poetry package, and its lines: where it comes from may be on a later one
-    own: list[str] | None = None  # those of the package being read
+    poetry: dict[int, list[tuple[int, str]]] = {}  # index in entries of each Poetry package, and its lines: where it comes from may be on a later one
+    own: list[tuple[int, str]] | None = None  # those of the package being read
     subtable = False  # whether the table being read is one Poetry package's, worked out once, as its name can be very long
     path, lists = "", False  # the last key after its table's name, and whether its value lists dependencies
     for number, text, table, array, key, value in _toml_lines(lines, _PYPROJECT_INLINE):
         if array is not None:
             if own is not None and table is not None:
-                own.append(text)
+                own.append((number, text))
             # Inside a multi-line array: its items, if it's one of dependencies.
             # When even the array's key is hidden, only clear requirements count.
             hidden = array == _HIDDEN
@@ -632,7 +672,7 @@ def _scan_pyproject(lines: list[tuple[int, str]]) -> list[Entry]:
                 own, named = None, _POETRY_PACKAGE.fullmatch(table)
                 subtable = named is not None
                 if named and named.group(1).lower() != "python":
-                    own = poetry[len(entries)] = ["{"]  # its lines are the keys of an inline table
+                    own = poetry[len(entries)] = [(number, "{")]  # its lines are the keys of an inline table
                     entries.append((number, named.group(1).replace(_DOT, "."), "registry", number, text))
             continue
         path = f"{table}.{key}" if table else key
@@ -649,12 +689,12 @@ def _scan_pyproject(lines: list[tuple[int, str]]) -> list[Entry]:
             entries.extend(found)
         elif table and subtable:
             if own is not None:
-                own.append(text)
+                own.append((number, text))
                 if key == "version":
                     entries[-1] = (*entries[-1][:3], number, text)
         elif named := _POETRY_PACKAGE.fullmatch(path):
             if named.group(1).lower() != "python":
-                own = poetry[len(entries)] = [value]
+                own = poetry[len(entries)] = [(number, value)]
                 entries.append((number, named.group(1).replace(_DOT, "."), "registry", number, text))
         elif table == "project" and key == "name" and (quoted := _STRING.match(value.strip())):
             project = normalise(_quoted(quoted), "pypi")
@@ -662,18 +702,23 @@ def _scan_pyproject(lines: list[tuple[int, str]]) -> list[Entry]:
             name, _, field = path.removeprefix("tool.uv.sources.").partition(".")
             if "." not in field:
                 # `name.path = ...`, or `path = ...` in [tool.uv.sources.name], is a key of the package's inline table.
-                own = uv.setdefault(normalise(name.replace(_DOT, "."), "pypi"), ["{"] if field else [])
-                own.append(f"{field} =" if field else value)
+                own = uv.setdefault(normalise(name.replace(_DOT, "."), "pypi"), [(number, "{")] if field else [])
+                own.append((number, f"{field} =" if field else value))
+    origins = [
+        (number, name, "origin", number, "")
+        for name, own in [*((entries[index][1], own) for index, own in poetry.items()), *uv.items()]
+        for number, text in own if _REMOTE_KEY.search(_bare(text))
+    ]
     for index, own in poetry.items():
         number, name, _, *version = entries[index]
-        entries[index] = (number, name, _inline_source("\n".join(own)), *version)
+        entries[index] = (number, name, _inline_source(own), *version)
     # uv lists a package from the workspace, a path, git or a URL by its bare
     # name and says where it comes from in [tool.uv.sources]. And a
     # requirement that names the project itself, like `all = ["me[test,docs]"]`,
     # pulls in its own extras; pip and uv don't download it. Build requirements are the
     # exception to that: they're installed from the index, even the project's
     # own name, into an isolated build environment.
-    sources = {name: _inline_source("\n".join(own)) for name, own in uv.items()}
+    sources = {name: _inline_source(own) for name, own in uv.items()}
     for index, (number, name, source, *version) in enumerate(entries):
         key = normalise(name, "pypi")
         if source != "registry":
@@ -682,7 +727,7 @@ def _scan_pyproject(lines: list[tuple[int, str]]) -> list[Entry]:
             entries[index] = (number, name, sources[key], *version)
         elif key == project and index not in build:
             entries[index] = (number, name, "local", *version)
-    return entries
+    return entries + origins
 
 
 _EQUALS = re.compile(r"\s*=")
@@ -699,19 +744,19 @@ def _strings_as_requirements(number: int, text: str, strict: bool) -> list[Entry
     return found
 
 
-def _inline_source(value: str) -> str:
+def _inline_source(own: list[tuple[int, str]]) -> str:
     """Where a Poetry or uv entry comes from, by the keys of its inline
-    table. Both take a list of them, one per marker: that's from the
-    registry if any of them is. So is one that uv takes only for a marker,
-    an extra or a group, since other installs go to the registry. Only whole
-    keys of the table itself count, not one like `x-path`, `x.path` or
-    `x = { path = "y" }`."""
+    table, whose lines are `own`. Both take a list of them, one per marker:
+    that's from the registry if any of them is. So is one that uv takes only
+    for a marker, an extra or a group, since other installs go to the
+    registry. Only whole keys of the table itself count, not one like
+    `x-path`, `x.path` or `x = { path = "y" }`."""
     # A table is read up to the first one inside it: no key that a package can have holds one.
     sources = {
         "registry" if re.search(r"(?:^|[,\n])[ \t]*(?:marker|extra|group)\s*=", item)
         else "local" if re.search(r"(?:^|[,\n])[ \t]*(?:path|workspace)\s*=", item)
         else "remote" if re.search(r"(?:^|[,\n])[ \t]*(?:git|url)\s*=", item) else "registry"
-        for item in re.findall(r"(?:^|[\[,])\s*\{([^{}]*)", _bare(value))
+        for item in re.findall(r"(?:^|[\[,])\s*\{([^{}]*)", _bare("\n".join(text for _, text in own)))
     }
     return next((source for source in ("registry", "remote", "local") if source in sources), "registry")
 
@@ -744,6 +789,7 @@ _CARGO_VERSION = re.compile(r"""^\s*(?P<q>["'])(?:[\^~=]|[<>]=?)?\s*(?:\d+(?:\.\
 def _scan_cargo(lines: list[tuple[int, str]]) -> list[Entry]:
     entries: list[Entry] = []
     packages: dict[str, int] = {}  # index in entries of each package, by its key with the tables it's in
+    gits: dict[int, int] = {}  # the same index of each one with a `git`, and the line that gives it
     for number, text, table, array, key, value in _toml_lines(lines, _CARGO_INLINE):
         if array is not None or (key is None and not _TABLE.match(text)):
             continue
@@ -767,11 +813,11 @@ def _scan_cargo(lines: list[tuple[int, str]]) -> list[Entry]:
         elif field in ("path", "workspace"):
             source = "local"
         elif field == "git" and source != "local":
-            source = "remote"
+            source, gits[packages[package]] = "remote", number
         elif field == "version":
             version = [number, text]
         entries[packages[package]] = (line, name, source, *version)
-    return entries
+    return entries + [(number, entries[index][1], "origin", number, "") for index, number in gits.items() if entries[index][2] == "remote"]
 
 
 # package.json
@@ -819,6 +865,8 @@ def _scan_package_json(lines: list[tuple[int, str]]) -> list[Entry]:
                 name, source = _npm_entry(key[0], token[1])
                 # An alias names the package in its value, which can be on a line of its own.
                 entries.append((key[1] if name == key[0] else number, name, source, number, token[1]))
+                if source == "remote":
+                    entries.append((number, name, "origin", number, ""))
             key = None
     return entries
 
