@@ -555,6 +555,7 @@ def test_a_package_from_a_local_path_is_not_a_dependency(spec):
 @pytest.mark.parametrize("spec", [
     "jsr:^1.0.8", "jsr:@std/path@^1", "acme/ui", "github:acme/ui", "GitHub:acme/ui", " github:acme/ui", "gist:11081aaa281", "acme/ui#semver:^1 || ^2",
     "git@github.com:acme/ui.git", "acme:x@github.com/acme/ui", "ssh://git@github.com/acme/ui", "HTTPS://acme.example/ui.tgz",
+    "acme/u%69", "acme/ui+x#v1", r"acme\/ui",
 ])
 def test_a_package_from_another_registry_or_git_is_new_and_npm_isnt_asked(spec):
     lookup = FakeLookup({"acme-ui": PackageInfo(exists=False)})
@@ -897,6 +898,7 @@ def test_a_package_in_its_own_table_can_have_escapes_in_its_name():
 
 def test_writing_a_name_without_its_escapes_adds_no_package():
     assert new_names(diff("Cargo.toml", ['evil = "1"'], removed=['"\\u0065vil" = "1"'], context=["[dependencies]"])) == []
+    assert new_names(diff("package.json", ['    "@acme/ui": "^1.0.0"'], removed=[r'    "@acme\/ui": "^1.0.0"'], context=["{", '  "dependencies": {'])) == []
 
 
 def test_an_escape_that_would_end_its_string_stays_one():

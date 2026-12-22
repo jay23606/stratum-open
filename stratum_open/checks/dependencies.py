@@ -486,11 +486,11 @@ _ESCAPE = re.compile(r"\\(?:x([0-9A-Fa-f]{2})|u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8}
 
 
 def _unescaped(text: str) -> str:
-    """The line with each such character written out, if a name or a version can have it: `"\\u0065vil"` is `"evil"`.
-    A byte order mark at the start of the file goes: package managers skip it."""
+    """The line with each such character written out, if a name or a version can have it: `"\\u0065vil"` is `"evil"`,
+    and JSON's `"evil\\/pkg"` is `"evil/pkg"`. A byte order mark at the start of the file goes: package managers skip it."""
     def written(match: re.Match) -> str:
         number = int(match[1] or match[2] or match[3] or "0", 16)
-        return chr(number) if 32 <= number < 127 and chr(number) not in "\"'\\" else match[0]
+        return chr(number) if 32 <= number < 127 and chr(number) not in "\"'\\" else "/" if match[0] == "\\/" else match[0]
 
     return _ESCAPE.sub(written, text.lstrip("\ufeff"))
 
@@ -875,7 +875,7 @@ def _scan_package_json(lines: list[tuple[int, str]]) -> list[Entry]:
 
 # As npm reads them: a scheme in any case, `owner/repo`, or `git@github.com:owner/repo`. Yarn's `patch:name@npm:1.0.0` isn't one.
 _NPM_REMOTE = re.compile(
-    r"\s*(?:(?:git|git\+[a-z]+|github|gitlab|bitbucket|gist|sourcehut|ssh|https?|jsr):|~?[\w.-]+/[\w.-]+(?:#.*)?$|(?!patch:)[^\s@]+@[\w.-]+[:/])", re.IGNORECASE
+    r"\s*(?:(?:git|git\+[a-z]+|github|gitlab|bitbucket|gist|sourcehut|ssh|https?|jsr):|[^\s/#@:]+/[^\s/#@:]+(?:#.*)?$|(?!patch:)[^\s@]+@[\w.-]+[:/])", re.IGNORECASE
 )
 
 
