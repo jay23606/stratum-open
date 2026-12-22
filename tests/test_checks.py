@@ -745,6 +745,7 @@ CHECKOUT = ["on: pull_request_target", "jobs:", "  a:", "    steps:", "      - u
     ("workflow/pull-request-target", ["--- # The CI", " on: pull_request_target"]),
     ("workflow/pwn-request", [*CHECKOUT, "        with:", f'          "ref": {HEAD}']),
     ("workflow/pwn-request", [*CHECKOUT, f'        with: {{ ref: "{HEAD}" }}']),
+    ("workflow/pwn-request", [*CHECKOUT, f'        with: {{ path: ., ref: "{HEAD}" }}']),
     ("workflow/pwn-request", [*CHECKOUT, "        with:", "          ref: >-", f"            {HEAD}"]),
     ("workflow/pwn-request", [*CHECKOUT, "        with:", f"          REF: {HEAD}"]),
     ("workflow/pwn-request", [*CHECKOUT, f'        with: {{ env: a, Ref: "{HEAD}" }}']),

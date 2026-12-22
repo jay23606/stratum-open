@@ -269,7 +269,8 @@ _DOCUMENT = re.compile(r"^(?:---|\.\.\.)(?!\S)")
 # To its end, or the line's. A `}}` in a string in it doesn't end it.
 _EXPRESSION = re.compile(r"\$\{\{((?:'[^']*(?:'|$)|[^'])*?)(?:\}\}|$)")
 # In an expression, `issue['title']` and `issue . title` are other ways to write `issue.title`, and case doesn't matter.
-_PROPERTY = re.compile(r"(?<!\s)\s*+(?:\[\s*'([\w-]+)'\s*\]|\.\s*)")
+# It stops at a line's end: in `{ path: ., ref: main }` the dot isn't part of the setting `_read` writes on the next line.
+_PROPERTY = re.compile(r"(?<![^\S\n])[^\S\n]*+(?:\[\s*'([\w-]+)'\s*\]|\.[^\S\n]*)")
 _EVENT = (
     r"github\.event\.(?:issue|pull_request|comment|review|review_comment|head_commit|commits|pages|discussion"
     r"|discussion_comment|workflow_run|\*)"
