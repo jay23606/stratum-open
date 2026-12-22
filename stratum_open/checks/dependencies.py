@@ -871,14 +871,20 @@ def _scan_package_json(lines: list[tuple[int, str]]) -> list[Entry]:
     return entries
 
 
+# As npm reads them: a scheme in any case, `owner/repo`, or `git@github.com:owner/repo`. Yarn's `patch:name@npm:1.0.0` isn't one.
+_NPM_REMOTE = re.compile(
+    r"\s*(?:(?:git|git\+[a-z]+|github|gitlab|bitbucket|gist|sourcehut|ssh|https?|jsr):|~?[\w.-]+/[\w.-]+(?:#.*)?$|(?!patch:)[^\s@]+@[\w.-]+[:/])", re.IGNORECASE
+)
+
+
 def _npm_entry(key: str, spec: str) -> tuple[str, str]:
-    if spec.startswith("npm:"):  # an alias: "lodash4": "npm:lodash@^4"
+    if spec[:4].lower() == "npm:":  # an alias: "lodash4": "npm:lodash@^4"
         target = spec[4:]
         return (target.rsplit("@", 1)[0] if "@" in target.lstrip("@") else target), "registry"
     # npm reads a spec that starts with a dot, `~/` or `/` as a path.
     if spec.startswith(("workspace:", "file:", "link:", "portal:", ".", "~/", "/")):
         return key, "local"
-    if re.match(r"^(?:git|git\+[a-z]+|github|gitlab|bitbucket|https?|jsr):|^[\w.-]+/[\w.-]+(?:#.*)?$", spec):
+    if _NPM_REMOTE.match(spec):
         return key, "remote"
     return key, "registry"
 
@@ -930,7 +936,7 @@ def _loose_names(kind: str, text: str) -> list[str]:
         requirement = _requirement(text)
         return [requirement[0]] if requirement else []
     if kind == "npm":
-        return re.findall(r'(?<!\\)"((?:\\.|[^"\\])*)"\s*:', text) + re.findall(r'"npm:(@?[^@"]+)', text)
+        return re.findall(r'(?<!\\)"((?:\\.|[^"\\])*)"\s*:', text) + re.findall(r'"(?i:npm):(@?[^@"]+)', text)
     if kind == "go":
         match = _GO_REQUIRE.match(text) or _GO_ENTRY.match(text)
         return [match.group("path")] if match else []
@@ -1035,7 +1041,7 @@ def _exact_version(kind: str, text: str) -> str | None:
         if version is None and kind == "pyproject" and (spec := _toml_version(text)):
             version = re.sub(r"^==?\s*", "", spec)  # a Poetry entry, where a bare version means exactly that version
     elif kind == "npm":
-        if text.startswith("npm:"):  # an alias: the version is after the target's name
+        if text[:4].lower() == "npm:":  # an alias: the version is after the target's name
             text = text[4:].rpartition("@")[2] if "@" in text[4:].lstrip("@") else ""
         version = re.sub(r"^=?\s*v?", "", text)
     elif kind == "cargo":

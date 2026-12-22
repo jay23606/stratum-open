@@ -552,7 +552,10 @@ def test_a_package_from_a_local_path_is_not_a_dependency(spec):
     assert lookup.asked == []
 
 
-@pytest.mark.parametrize("spec", ["jsr:^1.0.8", "jsr:@std/path@^1", "acme/ui", "github:acme/ui"])
+@pytest.mark.parametrize("spec", [
+    "jsr:^1.0.8", "jsr:@std/path@^1", "acme/ui", "github:acme/ui", "GitHub:acme/ui", " github:acme/ui", "gist:11081aaa281", "acme/ui#semver:^1 || ^2",
+    "git@github.com:acme/ui.git", "acme:x@github.com/acme/ui", "ssh://git@github.com/acme/ui", "HTTPS://acme.example/ui.tgz",
+])
 def test_a_package_from_another_registry_or_git_is_new_and_npm_isnt_asked(spec):
     lookup = FakeLookup({"acme-ui": PackageInfo(exists=False)})
     (finding,) = check(diff("package.json", [f'    "acme-ui": "{spec}"'], context=["{", '  "dependencies": {']), lookup=lookup)
@@ -579,6 +582,12 @@ def test_a_package_json_dependency_is_found_however_its_lines_are_broken(added, 
 def test_only_the_dependencies_among_the_keys_on_one_line_count():
     line = '{"engines": {"node": "20.0.0"}, "pnpm": {"dependencies": {"a": "1.0.0"}}, "files": ["b", "c"], "dependencies": {"d": "npm:e@1.0.0"}, "f": "1.0.0"}'
     assert new_names(diff("package.json", [line], new=True)) == [("npm", "e", 1, True)]
+
+
+def test_an_npm_alias_is_read_in_any_case_and_a_yarn_patch_is_not_a_url():
+    lines = ['    "lodash": "NPM:evil-pkg@1.0.0",', '    "chalk": "patch:chalk@npm:5.0.0#./chalk.patch"']
+    text = diff("package.json", lines, removed=['    "lodash": "^4.0.0",', '    "chalk": "^5.0.0"'], context=["{", '  "dependencies": {'])
+    assert new_names(text) == [("npm", "evil-pkg", 3, True)] and pins(text) == [("npm", "evil-pkg", "1.0.0", 3)]
 
 
 def test_a_package_from_a_catalog_comes_from_the_registry():
