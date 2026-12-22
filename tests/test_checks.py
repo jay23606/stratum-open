@@ -76,10 +76,38 @@ def test_secrets_are_critical(line):
     assert finding.category == "security"
 
 
+@pytest.mark.parametrize("path,line", [
+    ("a.rs", 'const PASSWORD: &str = "9f8e7d6c5b4a3210";'),
+    ("a.rs", "pub static API_KEY: &'static str = \"9f8e7d6c5b4a3210\";"),
+    ("a.rs", 'const SECRET_KEY: &[u8] = b"9f8e7d6c5b4a3210";'),
+    ("a.go", 'const password string = "9f8e7d6c5b4a3210"'),
+    ("a.go", "\tpassword := `9f8e7d6c5b4a3210`"),
+    ("a.js", "const password = `9f8e7d6c5b4a3210`;"),
+    ("a.ts", "login({ user, password: `9f8e7d6c5b4a3210` })"),
+])
+def test_a_secret_is_found_in_each_languages_own_declaration(path, line):
+    assert "code/secret" in rules(run(diff(path, [line])))
+
+
+@pytest.mark.parametrize("path,line", [
+    ("README.md", "Set `token: `9f8e7d6c5b4a3210`` in the file."),
+    ("a.sh", "PASSWORD=`get-password-9f8e7d6c5b4a3210`"),
+    ("a.js", " * @param token: `refreshTokenFromServer2`"),
+    ("a.go", "x := 1 // the token: `refreshTokenFromServer2`"),
+    ("a.js", "const token = `${prefix}9f8e7d6c5b4a3210`;"),
+    ("a.go", "secretAccessKey = `aws_secret_access_key`"),
+    ("a.rs", 'const MODEL_PRIVATE_KEY: &str = "__pydantic_private__";'),
+])
+def test_a_name_or_a_bit_of_code_in_quotes_is_not_a_secret(path, line):
+    assert "code/secret" not in rules(run(diff(path, [line])))
+
+
 def test_a_long_run_of_spaces_after_a_secrets_name_is_read_once():
-    lines = ["token: a" + " " * 40_000 + "b", "token: str" + " " * 40_000 + "= '9f8e7d6c5b4a3210'"]
+    lines = ["token: a" + " " * 40_000 + "b", "token: str" + " " * 40_000 + "= '9f8e7d6c5b4a3210'",
+             "token: &'a" + " " * 40_000 + "b", "token" + " " * 40_000 + "string", "token:`" * 6_000, "token=`a1b2c3d4` " * 2_500]
     start = time.process_time()
     assert found(lines, "docs/notes.md") == [("code/secret", 2)]
+    assert found(lines, "src/notes.js") == [("code/secret", 2), ("code/secret", 6)]
     assert time.process_time() - start < 2
 
 
