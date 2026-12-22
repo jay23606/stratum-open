@@ -1386,6 +1386,24 @@ def test_joiners_inside_emoji_and_scripts_are_fine():
     assert "unicode/hidden" not in rules(run(diff("i18n/fa.json", [f'"family": "{family}", "want": "{persian}"'])))
 
 
+def test_variation_selectors_that_spell_something_are_counted():
+    hidden = "".join(chr(0xE0100 + byte - 16) for byte in b"require('child_process')")
+    finding = only(run(diff("src/a.js", [f"const p = `{hidden}`;"])), "unicode/hidden")
+    assert "24 variation selectors" in finding.detail
+    for line in ("isAdmin\ufe00 = True", "\u2764\ufe0f\ufe0f", "\u2764\u200d\ufe01\u200d\ufe02\u2764"):
+        assert "unicode/hidden" in rules(run(diff("src/a.py", [line])))
+
+
+def test_a_variation_selector_in_an_emoji_a_keycap_or_a_chinese_name_is_fine():
+    assert agents.hidden_characters("\u2764\ufe0f\u200d\U0001f525 1\ufe0f\u20e3 \u845b\U000e0100\u57ce") == []
+
+
+@pytest.mark.parametrize("letter", ["\u3164", "\uffa0", "\u115f", "\u1160"])
+def test_a_variable_named_with_a_letter_that_shows_nothing_is_found(letter):
+    finding = only(run(diff("src/a.js", [f"const {{ timeout, {letter} }} = req.query;"])), "unicode/hidden")
+    assert "FILLER" in finding.detail
+
+
 def test_a_bom_only_counts_away_from_the_start():
     assert "unicode/hidden" not in rules(run(diff("a.py", ["\ufeffimport os"], new=True)))
     assert "unicode/hidden" in rules(run(diff("a.py", ["import os", "\ufeffimport sys"], new=True)))
