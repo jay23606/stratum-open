@@ -428,8 +428,8 @@ def find_new(files: list[FileDiff], contents: dict[str, str] | None = None) -> l
 
 # Each scanner returns (line, name, source, version's line, version's text) for
 # every dependency it can see, added or not. source: "registry", "remote" (git
-# or URL) or "local". The text is the key and value, or the requirement, that
-# gives the version.
+# or URL) or "local". The text is the key and value, the requirement, or in
+# package.json the value alone, that gives the version.
 Entry = tuple[int, str, str, int, str]
 # One alternative per quote, with the backslash kept out of the plain-character class, so a
 # backslash is consumed one way only: the ambiguous form backtracks exponentially on long lines.
@@ -799,8 +799,7 @@ def _scan_cargo(lines: list[tuple[int, str]]) -> list[Entry]:
 
 
 # package.json
-_JSON_KEY = re.compile(r'^\s*"((?:\\.|[^"\\])*)"\s*:\s*(.*)$')
-_JSON_STRING = re.compile(r'(?<!\\)"(?:\\.|[^"\\])*"')  # (?<!\\) as in _STRING
+_JSON_TOKEN = re.compile(r'(?<!\\)"((?:\\.|[^"\\])*)"|[{}\[\]:,]')  # (?<!\\) as in _STRING
 _NPM_SECTIONS = {"dependencies", "devDependencies", "peerDependencies", "optionalDependencies"}
 _NPM_NAME = re.compile(r"(?:@[a-z0-9][\w.-]*/)?[a-z0-9][\w.-]*")
 _NPM_SPEC = re.compile(
@@ -817,30 +816,34 @@ _NPM_FIELDS = {
 def _scan_package_json(lines: list[tuple[int, str]]) -> list[Entry]:
     entries = []
     stack: list[str] = []  # the key of each open object; "" for the root
+    # The last string, which may be a key, and the key whose value comes next, each with its line.
+    string: tuple[str, int] | None = None
+    key: tuple[str, int] | None = None
     previous: int | None = None
     for number, text in lines:
         if number != (previous or 0) + 1:
-            stack = [_HIDDEN]  # a gap: where this line sits is hidden
+            stack, string, key = [_HIDDEN], None, None  # a gap: where this line sits is hidden
         previous = number
-        key_line = _JSON_KEY.match(text)
-        if key_line and stack:
-            key, value = key_line.group(1), key_line.group(2).strip().rstrip(",").strip()
-            spec = value[1:-1] if len(value) >= 2 and value[0] == value[-1] == '"' else None
-            section = stack[-1]
-            if spec is not None and (
-                (section in _NPM_SECTIONS and len(stack) == 2)
-                or (section == _HIDDEN and key not in _NPM_FIELDS and _NPM_NAME.fullmatch(key) and _NPM_SPEC.match(spec))
+        for token in _JSON_TOKEN.finditer(text):
+            mark = token[0]
+            if mark == ":":
+                key = string
+                continue
+            if mark in "{[":
+                stack.append(key[0] if key else "")
+            elif mark in "}]":
+                del stack[-1:]
+                stack = stack or [_HIDDEN]  # closed past what's shown
+            elif mark != "," and key is None:
+                string = token[1], number
+            elif mark != "," and stack and (
+                (stack[-1] in _NPM_SECTIONS and len(stack) == 2)
+                or (stack[-1] == _HIDDEN and key[0] not in _NPM_FIELDS and _NPM_NAME.fullmatch(key[0]) and _NPM_SPEC.match(token[1]))
             ):
-                entries.append((number, *_npm_entry(key, spec), number, text))
-        opened = key_line.group(1) if key_line else ""
-        for char in _JSON_STRING.sub('""', text):
-            if char in "{[":
-                stack.append(opened)
-                opened = ""
-            elif char in "}]" and stack:
-                stack.pop()
-                if not stack:
-                    stack = [_HIDDEN]  # closed past what's shown
+                name, source = _npm_entry(key[0], token[1])
+                # An alias names the package in its value, which can be on a line of its own.
+                entries.append((key[1] if name == key[0] else number, name, source, number, token[1]))
+            key = None
     return entries
 
 
@@ -903,11 +906,7 @@ def _loose_names(kind: str, text: str) -> list[str]:
         requirement = _requirement(text)
         return [requirement[0]] if requirement else []
     if kind == "npm":
-        key = _JSON_KEY.match(text)
-        if not key:
-            return []
-        alias = re.search(r'"npm:(@?[^@"]+)', text)
-        return [key.group(1)] + ([alias.group(1)] if alias else [])
+        return re.findall(r'(?<!\\)"((?:\\.|[^"\\])*)"\s*:', text) + re.findall(r'"npm:(@?[^@"]+)', text)
     if kind == "go":
         match = _GO_REQUIRE.match(text) or _GO_ENTRY.match(text)
         return [match.group("path")] if match else []
@@ -1012,11 +1011,9 @@ def _exact_version(kind: str, text: str) -> str | None:
         if version is None and kind == "pyproject" and (spec := _toml_version(text)):
             version = re.sub(r"^==?\s*", "", spec)  # a Poetry entry, where a bare version means exactly that version
     elif kind == "npm":
-        key_line = _JSON_KEY.match(text)
-        spec = key_line.group(2).strip().rstrip(",").strip().strip('"') if key_line else ""
-        if spec.startswith("npm:"):  # an alias: the version is after the target's name
-            spec = spec[4:].rpartition("@")[2] if "@" in spec[4:].lstrip("@") else ""
-        version = re.sub(r"^=?\s*v?", "", spec)
+        if text.startswith("npm:"):  # an alias: the version is after the target's name
+            text = text[4:].rpartition("@")[2] if "@" in text[4:].lstrip("@") else ""
+        version = re.sub(r"^=?\s*v?", "", text)
     elif kind == "cargo":
         spec = _toml_version(text)
         version = spec[1:].strip() if spec and spec.startswith("=") else None  # a bare "1.2.3" is ^1.2.3

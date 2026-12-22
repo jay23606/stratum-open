@@ -470,6 +470,27 @@ def test_a_package_from_another_registry_or_git_is_new_and_npm_isnt_asked(spec):
     assert lookup.asked == []
 
 
+@pytest.mark.parametrize("added,line", [
+    (['  "dependencies": {', '    "express": "4.19.2", "evil-pkg": "1.0.0"', "  }"], 4),
+    (['  "dependencies": { "express": "4.19.2", "evil-pkg": "1.0.0" }'], 3),
+    (['  "scripts": { "a": "b" }, "dependencies": {"express":"4.19.2","evil-pkg":"1.0.0"}'], 3),
+    (['  "dependencies":', "  {", '    "express": "4.19.2"', '    , "evil-pkg":', '    "1.0.0"', "  }"], 6),
+])
+def test_a_package_json_dependency_is_found_however_its_lines_are_broken(added, line):
+    before = ["{", '  "private": true,']
+    assert new_names(diff("package.json", added + ["}"], context=before))[1:] == [("npm", "evil-pkg", line, True)]
+    assert ("npm", "evil-pkg", "1.0.0") in [pin[:3] for pin in pins(diff("package.json", added + ["}"], context=before))]
+    # Written in the usual way, or back, it's the same package.
+    usual = ['  "dependencies": {', '    "express": "4.19.2",', '    "evil-pkg": "1.0.0"', "  }"]
+    assert new_names(diff("package.json", added, removed=usual, context=before)) == []
+    assert new_names(diff("package.json", usual, removed=added, context=before)) == []
+
+
+def test_only_the_dependencies_among_the_keys_on_one_line_count():
+    line = '{"engines": {"node": "20.0.0"}, "pnpm": {"dependencies": {"a": "1.0.0"}}, "files": ["b", "c"], "dependencies": {"d": "npm:e@1.0.0"}, "f": "1.0.0"}'
+    assert new_names(diff("package.json", [line], new=True)) == [("npm", "e", 1, True)]
+
+
 def test_a_package_json_version_bump_is_not_new():
     assert new_names(diff("package.json", ['    "express": "^4.20.0",'], removed=['    "express": "^4.19.2",'])) == []
 
