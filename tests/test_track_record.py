@@ -4,7 +4,11 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from fakes import FakeGitHub
+from stratum_open.github.api import GitHubError
+from stratum_open.policy import parse_policy
 from stratum_open.repo.history import recent_commits
+from stratum_open.runner import Context, record_for
 from stratum_open.track_record import author_identity, build_records
 
 NOW = datetime(2026, 11, 1, tzinfo=timezone.utc)
@@ -206,6 +210,22 @@ def test_a_number_a_merged_in_commit_brings_isnt_a_pr_here(repo):
 
     repo.squash(41, "Undo the dates", email=BOB, day=13, body="Reverts acme/widget#30")  # GitHub's description of a revert PR
     assert [(s.pr.number, s.kind) for s in records(repo)["alice"].strikes] == [(30, "revert")]
+
+
+def test_a_login_someone_gave_up_doesnt_bring_their_record(repo):
+    """Alice renamed her account to alice2, and a newcomer took the name `alice`."""
+    repo.squash(30, "Parse dates", email=ALICE, day=10)
+    gh = FakeGitHub(diff="")
+    ctx = Context(gh=gh, policy=parse_policy("track_record:\n  window_days: 36500\n"), model=None, bot="stratum[bot]", checkout=repo.path)
+
+    gh.commit_emails = lambda login: {ALICE} if login == "alice2" else set()
+    assert [len(record_for(ctx, login).merged) for login in ("alice", "alice2")] == [0, 1]
+
+    def down(login):
+        raise GitHubError(502, "Bad gateway")
+
+    gh.commit_emails = down
+    assert len(record_for(ctx, "alice").merged) == 1  # all there is to go by
 
 
 def test_a_pr_never_counts_against_itself(repo):

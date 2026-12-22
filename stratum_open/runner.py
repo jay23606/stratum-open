@@ -922,18 +922,18 @@ def _record(ctx: Context, pull: dict) -> AuthorRecord | None:
 
 
 def _identities(ctx: Context, login: str) -> set[str]:
-    """A login and the commit emails GitHub links to it."""
-    found = {login} if login else set()
+    """The commit emails GitHub links to a login. The login itself only when
+    they can't be read: the noreply emails that name it can be those of
+    someone who gave it up, whose record isn't the new owner's."""
     try:
-        found |= ctx.gh.commit_emails(login) if login else set()
+        return ctx.gh.commit_emails(login) if login else set()
     except GitHubError:
-        pass
-    return found
+        return {login}
 
 
 def record_for(ctx: Context, login: str) -> AuthorRecord | None:
     """A login's record. Commits carry emails, not logins, so the emails
-    GitHub links to the login are matched too."""
+    GitHub links to the login are matched."""
     policy = ctx.policy.track_record
     if not ctx.checkout or not login or excluded(ctx, login):
         return None
