@@ -2,9 +2,12 @@
 
 A merged PR counts against its author when, later on the default branch:
 - its merge or squash commit is reverted: "This reverts commit <sha>", a
-  "Reverts owner/repo#<n>" line, or a GitHub revert PR (branch `revert-<n>-…`), or
+  "Reverts owner/repo#<n>" line in the commit that lands the revert, or a
+  GitHub revert PR (branch `revert-<n>-…`), or
 - a commit landing within `followup_days` references it (`#<n>`) with "fix",
-  "fixes" or "follow-up".
+  "fixes" or "follow-up". A number written as a link or as code isn't a
+  reference, nor is a `(#<n>)` that ends a title or a list item: that's how
+  release notes list PRs.
 
 A commit with a `Stratum-Record: ignore` trailer counts against no one; on a
 merge or squash commit it covers every commit that PR brought in. Records are
@@ -31,7 +34,10 @@ _SQUASH_SUBJECT = re.compile(r"\(#(\d+)\)\s*$")
 _REVERTS_SHA = re.compile(r"\bThis reverts commit ([0-9a-f]{7,40})\b")
 _REVERTS_PR = re.compile(r"\bReverts [\w.-]+/[\w.-]+#(\d+)\b")
 _REVERT_BRANCH = re.compile(r"^Merge pull request #\d+ from [\w.-]+/revert-(\d+)-")
-_REFERENCE = re.compile(r"(?<![\w/&])#(\d+)\b")
+# At the end of a title or a list item, "(#5)" says which PR that is, not what it fixes.
+_ITS_NUMBER = re.compile(r"((?:\A|^[ \t]*[-*+] ).*)\(#\d[\d, #]*\)\.?\s*$", re.MULTILINE)
+# Release notes link the PRs they list, and a dependency bump quotes another project's: [#5](…), [`#5`](…), <a …>#5</a>.
+_REFERENCE = re.compile(r"(?<![\w/&])#(\d+)\b(?![\]`<])")
 _FIX_WORD = re.compile(r"\b(?:fix|fixes|follow[- ]?up)\b", re.IGNORECASE)
 _NOREPLY = re.compile(r"^(?:\d+\+)?([\w-]+(?:\[bot\])?)@users\.noreply\.github\.com$", re.IGNORECASE)
 
@@ -153,16 +159,15 @@ def _strikes(commit, landing, own, landed_by_sha, landed, followup_days):
 
     reverted = [landed_by_sha[sha] for prefix in _REVERTS_SHA.findall(commit.message)
                 for sha in landed_by_sha if sha.startswith(prefix)]
-    reverted += [landed.get(int(n)) for n in _REVERTS_PR.findall(commit.message)]
-    if commit is landing:
-        reverted += [landed.get(int(n)) for n in _REVERT_BRANCH.findall(commit.subject)]
+    if commit is landing:  # a "Reverts …#5" that a merge brings in can be another repo's, as when a fork merges upstream
+        reverted += [landed.get(int(n)) for n in _REVERTS_PR.findall(commit.message) + _REVERT_BRANCH.findall(commit.subject)]
     reverted = [pr for pr in reverted if earlier(pr)]
     if reverted:
         yield from ((pr, "revert") for pr in reverted)
         return
     if not _FIX_WORD.search(commit.message):
         return
-    for number in sorted({int(n) for n in _REFERENCE.findall(commit.message)}):
+    for number in sorted({int(n) for n in _REFERENCE.findall(_ITS_NUMBER.sub(r"\1", commit.message))}):
         pr = landed.get(number)
         if earlier(pr) and landing.time - pr.merged_at <= timedelta(days=followup_days):
             yield pr, "follow-up"

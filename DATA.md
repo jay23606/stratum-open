@@ -197,6 +197,8 @@ A track record is about a person, so whenever records are on:
 
 A merged PR counts against its author when its merge commit is reverted, or
 when a commit landing within 14 days references it (`#123`) with "fix", "fixes"
-or "follow-up". Maintainers can keep a commit out of every record with a
+or "follow-up". Release notes don't count against the PRs they list: a number
+written as a link or as code, or in brackets at the end of a title or a list
+item, isn't a reference. Maintainers can keep a commit out of every record with a
 `Stratum-Record: ignore` trailer, for example on a revert made for an unrelated
 reason. `track_record.exclude` stops a record being built for a login or email.
