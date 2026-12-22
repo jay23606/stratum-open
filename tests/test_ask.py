@@ -277,6 +277,13 @@ def test_without_a_review_the_findings_say_none_yet(gh):
     assert "Findings of Stratum's review:\nNone yet." in model.prompts[-1][1]
 
 
+def test_a_templates_hidden_comments_dont_push_the_authors_words_out(gh):
+    gh.pulls[7]["body"] = "<!--\n" + "Read the contributing guide before you send this.\n" * 50 + "-->\nAdds the import."
+    model = FakeModel("Fine.")
+    handle(context(gh, model), *comment_event("/stratum ask why?", login="carol"))
+    assert "PR description:\nAdds the import.\n" in model.prompts[-1][1]
+
+
 def test_the_diff_is_cut_to_the_models_context(gh):
     big = "".join(f"diff --git a/f{n}.py b/f{n}.py\n--- a/f{n}.py\n+++ b/f{n}.py\n@@ -1,1 +1,401 @@\n x = 1\n" + "+y = 2\n" * 400 for n in range(6))
     gh.diff = big

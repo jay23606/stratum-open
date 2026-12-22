@@ -352,16 +352,16 @@ def prompt_parts(title: str, description: str, files: list[FileDiff], policy: Po
     }
 
 
-def described(description: str) -> str:
+def described(description: str, most: int = MAX_DESCRIPTION_CHARS) -> str:
     """The PR's description as the prompts show it. From one that's too long,
     a template's hidden comments go first, not the author's own words."""
     # Imported here, since triage imports this module.
     from stratum_open.triage import _HTML_COMMENT
 
     text = (description or "").strip()
-    if len(text) > MAX_DESCRIPTION_CHARS:
+    if len(text) > most:
         text = _HTML_COMMENT.sub(r"\1", text).strip()
-    return text[:MAX_DESCRIPTION_CHARS] or "(no description)"
+    return text[:most] or "(no description)"
 
 
 def widened(file: FileDiff, contents: dict[str, str] | None, policy: Policy, room: int) -> FileDiff:

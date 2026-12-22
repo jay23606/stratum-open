@@ -22,7 +22,7 @@ from stratum_open.github import publish
 from stratum_open.github.api import WRITE, GitHubError
 from stratum_open.model import Reply
 from stratum_open.policy import Commands, endpoint_off
-from stratum_open.review import call_model, demention, parse, parse_with_rest, plain  # noqa: F401  (parse: re-exported) It lives next to demention(), which keeps model text from matching it
+from stratum_open.review import call_model, demention, described, parse, parse_with_rest, plain  # noqa: F401  (parse: re-exported) It lives next to demention(), which keeps model text from matching it
 from stratum_open.runner import Context, excluded, from_fork, record_for, review_pull
 from stratum_open.util import redact
 
@@ -445,7 +445,7 @@ def _ask_prompt(ctx: Context, number: int, question: str, thread_root: int | Non
     _, state = publish.current_state(gh.issue_comments(number), ctx.bot)
     parts = [
         f"Question:\n<question>\n{_TAG.sub('', question)}\n</question>",
-        f"PR title: {str(pull.get('title') or '')[:300]}\nPR description:\n{str(pull.get('body') or '').strip()[:2000] or '(none)'}",
+        f"PR title: {str(pull.get('title') or '')[:300]}\nPR description:\n{described(str(pull.get('body') or ''), 2000)}",
     ]
     findings = [f"- [{f.get('severity', '')}] {f.get('path') or 'the PR'}{':' + str(f['line_start']) if f.get('line_start') else ''} "
                 f"{str(f.get('title', ''))[:200]}" for f in state.findings[:MAX_ASK_FINDINGS] if not f.get("covered")]
