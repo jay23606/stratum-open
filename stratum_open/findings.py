@@ -182,25 +182,31 @@ def placeable(findings: list[Finding], files: list[FileDiff]) -> list[Finding]:
 def dedupe(findings: list[Finding]) -> list[Finding]:
     """One finding per fingerprint, and one per overlapping lines and
     category: the model often reports a problem twice in different words.
-    The most severe, anchored, confident copy wins."""
+    The most severe, anchored, confident copy wins. Two packages on one line
+    are two problems, whatever the dependency checks say of each."""
     kept: list[Finding] = []
     fingerprints: set[str] = set()
-    # The rules kept on each line, by path and category; "" for the model's; and whether they need a maintainer.
+    # The rules kept on each line, by path and category; "" for the model's; and whether they need a maintainer. Those
+    # about each package apart, "" for the ones about none, and all of them again under None.
     # A lookup, not a comparison with every finding kept so far, which takes minutes on a file of thousands.
-    on: dict[tuple[str, str, int], set[tuple[str, bool]]] = {}
+    on: dict[tuple[str, str, int, str | None], set[tuple[str, bool]]] = {}
     for finding in sorted(findings, key=lambda f: (-severity_rank(f.severity), not f.anchored, -f.confidence)):
         rule = finding.rule if finding.source == "check" else ""
+        named = re.search(r"`.*?`", finding.title) if rule.startswith("deps/") else None  # the package comes first in the title
+        package = named[0] if named else ""
         spots = [(finding.path, finding.category, n) for n in range(finding.line_start, finding.line_end + 1)] if finding.anchored else []
         if finding.fingerprint and finding.fingerprint in fingerprints:
             continue
         # A check's own rule doesn't count: that's two things found on the same line. Nor does one that needs
         # no maintainer, when this one does: without it, nobody would be asked to look.
-        if any(other != (rule or None) and (human or not finding.needs_human) for spot in spots for other, human in on.get(spot, ())):
+        if any(other != (rule or None) and (human or not finding.needs_human)
+               for spot in spots for about in (("", package) if package else (None,)) for other, human in on.get((*spot, about), ())):
             continue
         kept.append(finding)
         fingerprints.add(finding.fingerprint)
         for spot in spots:
-            on.setdefault(spot, set()).add((rule, finding.needs_human))
+            for about in (package, None):
+                on.setdefault((*spot, about), set()).add((rule, finding.needs_human))
     return kept
 
 

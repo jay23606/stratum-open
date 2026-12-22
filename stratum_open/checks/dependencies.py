@@ -47,7 +47,7 @@ long gone. The finding is critical when the records cover every version the
 registry still has, so no range avoids them, and high when they don't: ranges
 aren't resolved, so the PR's may not reach the bad version. A bad release that
 isn't the newest is missed. A review shows `deps/malicious` in place of the
-other findings on the package's line (`findings.dedupe`), and shows those again
+package's other findings on that line (`findings.dedupe`), and shows those again
 when it's ignored or muted: that doesn't approve the dependency.
 
 The only thing sent to a registry is a dependency's name. OSV is sent the
@@ -187,7 +187,9 @@ def _earlier(previous: Sequence[dict[str, Any]], dep: Dependency, rules: tuple[s
 
     found = [data for data in previous if data.get("rule") in rules and said(data)]
     here = [data for data in found if data["path"] == dep.path]
-    return [replace(Finding.from_dict(data), path=dep.path, line_start=dep.line, line_end=dep.line) for data in here or found]
+    # Named as it's written now, as this review's other findings on the package are: `dedupe` goes by the name.
+    return [replace(Finding.from_dict(data), title=re.sub("`.*?`", lambda _: in_code(dep.name), data["title"], count=1),
+                    path=dep.path, line_start=dep.line, line_end=dep.line) for data in here or found]
 
 
 def _known_vulnerable(files: list[FileDiff], contents: dict[str, str] | None, lookup: Any, published: list[tuple[Dependency, PackageInfo | None]],

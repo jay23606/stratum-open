@@ -1046,6 +1046,14 @@ def test_a_lookalike_is_high_and_needs_a_maintainer():
     assert finding.severity == "high" and finding.needs_human and "`reqeusts` looks like `requests`" == finding.title
 
 
+def test_every_package_of_a_short_list_on_one_line_is_shown():
+    lookup = FakeLookup({"made-up-pkg": PackageInfo(exists=False)})
+    text = diff("pyproject.toml", ['dependencies = ["flask", "made-up-pkg", "reqeusts", "unknown-pkg"]'], removed=['dependencies = ["flask"]'], context=["[project]"])
+    assert [finding.title for finding in dedupe(check(text, lookup=lookup))] == [
+        "`made-up-pkg` isn't on PyPI", "`reqeusts` looks like `requests`", "New dependency: `unknown-pkg`",
+    ]
+
+
 def test_a_dependency_from_git_gets_no_lookalike_check():
     assert rules(check(diff("requirements.txt", ["reqeusts @ git+https://example.org/r.git"]))) == ["deps/new"]
 

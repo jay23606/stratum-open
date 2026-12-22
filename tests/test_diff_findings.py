@@ -174,6 +174,20 @@ def test_two_check_findings_on_one_line_stay_apart():
     assert a.fingerprint != b.fingerprint and dedupe([a, b]) == [a, b]
 
 
+def test_a_dependency_finding_takes_the_place_only_of_those_about_the_same_package():
+    def on_line_2(severity, rule, title, source="check"):
+        return Finding(title, "x", severity, "supply-chain", "app/users.py", 2, source=source, rule=rule, needs_human=source == "check")
+
+    missing, typo = on_line_2("high", "deps/missing", "`made-up` isn't on PyPI"), on_line_2("high", "deps/lookalike", "`reqeusts` looks like `requests`")
+    new = [on_line_2("low", "deps/new", f"New dependency: `{name}`") for name in ("made-up", "reqeusts", "requests")]
+    model, other = on_line_2("medium", "model:x", "Unpinned `requests`", "model"), on_line_2("critical", "workflow/x", "`requests` is run")
+    findings = [*new, missing, typo, model]
+    assign_fingerprints([*findings, other], parse_diff(DIFF))
+    assert dedupe(findings) == [missing, typo, new[2]]
+    assert dedupe([*findings, other]) == [other]
+    assert dedupe([new[2], model]) == [model, new[2]]
+
+
 def test_a_finding_that_needs_a_maintainer_is_dropped_only_for_another_that_does():
     files = parse_diff(DIFF)
 
