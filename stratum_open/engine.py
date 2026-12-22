@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import traceback
 from dataclasses import dataclass, field, replace
+from functools import cache
 from os.path import commonprefix
 from typing import Any, Callable, Collection, Sequence
 
@@ -342,20 +343,34 @@ def carry(prior: list[dict], files: list[FileDiff], current: set[str], reviewed_
     return carried, gone
 
 
-def follow(prior: list[dict], files: list[FileDiff], changed: set[str] | None) -> dict[str, str]:
+def follow(prior: list[dict], files: list[FileDiff], changed: set[str] | None, ignored: Callable[[str], bool],
+           read: Callable[[str], str | None]) -> dict[str, str]:
     """Moves the prior findings of a file that left the diff to the file it is
-    now: the one git says it was renamed to, or a new one that has the code
-    (of those `changed` since the last review, when that's known), the one with
-    the most similar path if several do. Changes `prior` in place. A path is
-    part of a fingerprint, so this returns the new ones by the old ones."""
-    here = {f.path for f in files if f.status != "deleted"}
+    now: the one git says it was renamed to, or a new one that has the code and
+    much of the old file (of those `changed` since the last review, when that's
+    known), the one with the most similar path if several do. Never one the
+    model isn't sent, such as an `ignored` one. `read` gives a file's text at
+    the last review, or None. Changes `prior` in place. A path is part of a
+    fingerprint, so this returns the new ones by the old ones."""
+    here = {f.path for f in files if f.status != "deleted"} | {f.old_path for f in files if f.no_diff}  # `carry` moves those itself
     left = [data for data in prior if data.get("path") and data["path"] not in here]
     if not left:
         return {}
-    renamed = {f.old_path: f for f in files if f.old_path and not f.no_diff}
+    candidates = [f for f in files if (f.status == "added" or f.old_path) and sendable(f, ignored)]
+    renamed = {f.old_path: f for f in candidates if f.old_path}
     # With each file's text, to pass over at once those without the first line of the code: a PR can move thousands.
-    new = [(f, "\n".join(map(_norm, f.new_side().values()))) for f in files
-           if (f.status == "added" or f.old_path) and (changed is None or f.path in changed)]
+    new = [(f, "\n".join(map(_norm, f.new_side().values()))) for f in candidates if changed is None or f.path in changed]
+    read = cache(read)
+
+    @cache
+    def alike(old: str, text: str) -> bool:
+        """Whether more than half the lines of one are in the other: it moved, was split or was merged. A line like `return None` is in many files."""
+        before = read(old)
+        if before is None:
+            return True
+        a, b = ({line for line in map(_norm, side.split("\n")) if line} for side in (before, text))
+        return 2 * len(a & b) > min(len(a), len(b))
+
     saved, moved = {data.get("fingerprint") for data in prior}, {}
     for data in left:
         old = data["path"]
@@ -366,7 +381,7 @@ def follow(prior: list[dict], files: list[FileDiff], changed: set[str] | None) -
         snippet = data.get("snippet") if isinstance(data.get("snippet"), str) else ""
         start = _norm(snippet.strip().split("\n")[0])
         options = [renamed[old]] if old in renamed else sorted(
-            (f for f, text in new if start and start in text),
+            (f for f, text in new if start and start in text and alike(old, text)),
             key=lambda f: -len(commonprefix([f.path, old])) - len(commonprefix([f.path[::-1], old[::-1]])))
         file, lines = next(((f, at) for f in options if (at := _where_now(finding, snippet, f))), (renamed.get(old), None))
         if file is None:

@@ -263,8 +263,7 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
             compared = gh.compare_files(state.head, head)
             since = set(compared) & set(paths) if compared is not None else None
     changed = None if full else since
-    moved = follow(state.findings, files, since)
-    state.ignored = [moved.get(fp, fp) for fp in state.ignored]
+    moved = _follow(ctx, state, files, since)
     # `unread` records paths, not passes: a file read again goes through every
     # pass (per-file, lenses, chunked, verify, synthesis), even if one failed.
     # The tries count only on the commit they were made on, and `/stratum
@@ -631,6 +630,19 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
     return Outcome(number, "published", findings, sorted_pr, result, body, early=early, head=head)
 
 
+def _follow(ctx: Context, state: publish.State, files: list[FileDiff], since: set[str] | None) -> dict[str, str]:
+    """`engine.follow` for the last review's findings, and for what was ignored."""
+    def read(path: str) -> str | None:
+        try:
+            return ctx.gh.file_text(path, state.reviewed, max_bytes=MAX_MOVED_BYTES)
+        except GitHubError:
+            return None
+
+    moved = follow(state.findings, files, since, ctx.policy.ignored, read)
+    state.ignored = [moved.get(fp, fp) for fp in state.ignored]
+    return moved
+
+
 def _early_threads(threads: list[dict], early: publish.Early, bot: str) -> dict[str, dict]:
     """The open threads the early post started, by fingerprint. It started
     none where Stratum had an open thread already, so for each of its
@@ -666,8 +678,7 @@ def post_early(ctx: Context, number: int) -> Outcome:
             and not any(f.path in state.unread and sendable(f, ctx.policy.ignored) for f in files)):
         return Outcome(number, "skipped", note="this commit has been reviewed")
     muted = sorted(ctx.storage.muted_rules(gh.repo)) if ctx.feedback else []
-    moved = follow(state.findings, files, None)
-    state.ignored = [moved.get(fp, fp) for fp in state.ignored]
+    moved = _follow(ctx, state, files, None)
     # What the full review will leave out, so nothing goes up here only to be taken down.
     learned = (feedback.learn(gh, ctx.bot, lookback=ctx.policy.review.learn_lookback, resets=ctx.storage.vote_resets(gh.repo))
                if ctx.policy.review.learn_from_history else None)

@@ -869,6 +869,47 @@ def test_a_finding_on_a_file_that_left_the_pr_doesnt_go_to_one_that_was_there():
     assert pr.review() == ([], READY, "success") and pr.threads() == [("Division by zero", "Resolved: this file is no longer changed by the PR.")]
 
 
+@pytest.mark.parametrize("moved_to", [None, "app/io/load.py"])
+@pytest.mark.parametrize("force", [False, True])
+def test_a_finding_on_a_common_line_doesnt_go_to_another_file_that_has_it(moved_to, force):
+    load = ["def load(path):", "    if not exists(path):", "        return None", "    return read(path)"]
+    pr = PR(new_file("app/load.py", *load))
+    pr.gh.files["app/load.py", "a" * 40] = "\n".join(load)
+    pr.review(said(load[2], "A missing file reads as empty", "critical", path="app/load.py"))
+    queue = new_file("app/queue.py", "def pop(self):", "    if not self.items:", "        return None", "    return self.items.pop()")
+    fixed = new_file(moved_to, *load[:2], "        raise NotFound(path)", load[3]) if moved_to else ""  # it's fixed as it moves
+    pr.push(queue + fixed, "app/load.py", "app/queue.py", *[moved_to] * bool(moved_to))
+    if force:
+        pr.gh.compare.clear()
+    assert pr.review() == ([], READY, "success") and pr.threads()[0][1] == "Resolved: this file is no longer changed by the PR."
+
+
+def test_a_finding_moves_with_its_code_when_the_file_is_split_or_joined_to_another():
+    rest = [f"RATE_{n} = {n}" for n in range(20)]
+    for old, new in ((TOTAL + rest, TOTAL), (TOTAL, TOTAL + rest)):
+        pr = PR(new_file("app/a.py", *old))
+        pr.gh.files["app/a.py", "a" * 40] = "\n".join(old)
+        first = pr.review(DIVISION)
+        pr.push(new_file("lib/total.py", *new) + new_file("lib/other.py", "x = 1"), "app/a.py", "lib/total.py", "lib/other.py")
+        assert pr.review() == first and pr.threads() == OPEN[:1] and pr.state().findings[0]["path"] == "lib/total.py"
+
+
+def test_a_finding_on_a_renamed_file_with_no_diff_stays_with_it():
+    pr = PR(new_file("app/a.py", *TOTAL))
+    first = pr.review(DIVISION)
+    pr.push(unsent("lib/a.py", old="app/a.py") + new_file("app/copy.py", *TOTAL), "app/a.py", "lib/a.py", "app/copy.py")
+    for _ in range(2):
+        assert pr.review()[0] == first[0] and pr.state().findings[0]["path"] == "lib/a.py"
+
+
+def test_a_finding_doesnt_move_to_a_file_the_model_is_never_sent():
+    for diff in (new_file("vendor/a.py", *TOTAL), renamed("app/a.py", "vendor/a.py", *TOTAL)):
+        pr = PR(new_file("app/a.py", *TOTAL))
+        pr.review(DIVISION)
+        pr.push(diff, "app/a.py", "vendor/a.py")
+        assert pr.review() == ([], READY, "success") and pr.threads()[0][1] == "Resolved: this file is no longer changed by the PR."
+
+
 @pytest.mark.parametrize("before, after", [(["app/a.py", "app/b.py"], "app/b.py"), (["app/a.py", "app/b.py"], "app/c.py")])
 def test_two_files_that_become_one_leave_one_comment_open(before, after):
     pr = PR("".join(new_file(path, *TOTAL) for path in before))
