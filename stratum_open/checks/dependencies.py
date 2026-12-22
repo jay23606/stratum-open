@@ -904,7 +904,7 @@ def _scan_go_mod(lines: list[tuple[int, str]]) -> list[Entry]:
         if number != (previous or 0) + 1:
             block = _HIDDEN
         previous = number
-        if text.strip() == ")":
+        if text.partition("//")[0].strip() == ")":
             block = None
             continue
         opened = _GO_BLOCK.match(text)

@@ -792,6 +792,12 @@ def test_go_requirements_are_found_and_indirect_ones_left_out():
     assert [(name, line) for _, name, line, _ in found] == [("github.com/spf13/cobra", 5), ("golang.org/x/sync", 8)]
 
 
+@pytest.mark.parametrize("end", [")", ") // keep", "\t)//"])
+def test_a_go_block_ends_at_its_bracket_whatever_comment_follows(end):
+    lines = ["module x", "exclude (", "\tgithub.com/x/y v1.0.0", end, "require github.com/evil/pkg v1.0.0"]
+    assert new_names(diff("go.mod", lines, new=True)) == [("go", "github.com/evil/pkg", 5, True)]
+
+
 def test_go_lines_whose_block_is_hidden():
     text = diff("go.mod", ["require github.com/spf13/pflag v1.0.5", "\tgithub.com/acme/thing v0.3.0", "\tgithub.com/a/b v1.0.0 // indirect"],
                 context=["\tgolang.org/x/sync v0.7.0"], start=12)
