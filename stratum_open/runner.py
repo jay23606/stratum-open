@@ -378,7 +378,8 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
                                else "the next review reads again the ones the chunked review didn't read in full either." if again
                                else "the chunked review didn't read those files in full either."))
         if large.salvaged_calls:
-            problems.append(f"{large.salvaged_calls} of the per-file replies weren't the JSON asked for or were cut off; anything found after the cut is missing.")
+            verb = "wasn't the JSON asked for or was" if large.salvaged_calls == 1 else "weren't the JSON asked for or were"
+            problems.append(f"{large.salvaged_calls} of the per-file replies {verb} cut off; anything found after the cut is missing.")
 
     # What the model read this time, and what's left for the next review: the
     # files whose call failed or was cut off, and those it was to read again
@@ -1311,7 +1312,12 @@ def lost_replies(failed: int, calls: int, in_part: int, unplaced: list[str], cov
         lines.append(f"{failed} of {calls} model calls failed; "
                      + ("the chunked review still covered those files." if covered else "some files weren't reviewed."))
     if in_part:
-        lines.append(f"{in_part} of the model's replies weren't the JSON asked for or were cut off; anything it found after the cut is missing.")
+        # "1 of the model's replies wasn't ... or was cut off"; "2 of the model's replies weren't ... or were cut off"
+        if in_part == 1:
+            verb, pronoun = "wasn't the JSON asked for or was", "it"
+        else:
+            verb, pronoun = "weren't the JSON asked for or were", "they"
+        lines.append(f"{in_part} of the model's replies {verb} cut off; anything {pronoun} found after the cut is missing.")
     if unplaced := list(dict.fromkeys(unplaced)):
         lines.append("Left out, because the model's name for the file fits several changed ones: " + "; ".join(unplaced[:10])
                      + (f"; and {len(unplaced) - 10} more." if len(unplaced) > 10 else "."))

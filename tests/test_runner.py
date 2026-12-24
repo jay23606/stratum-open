@@ -2216,7 +2216,7 @@ def test_a_cut_off_reply_never_passes_the_check(gh):
     outcome = review_pull(context(gh, FakeModel(cut)), 7)
     assert outcome.review.salvaged_calls == 1
     assert gh.checks[-1]["conclusion"] != "success"
-    assert "were cut off; anything it found after the cut is missing" in gh.issue_comments_[7][0]["body"]
+    assert "was cut off; anything it found after the cut is missing" in gh.issue_comments_[7][0]["body"]
 
 
 def test_a_finding_that_fits_several_files_is_named_until_it_can_be_placed():
@@ -2234,6 +2234,19 @@ def test_a_finding_that_fits_several_files_is_named_until_it_can_be_placed():
     gh.move_head(7, "b" * 40)
     review_pull(context(gh, FakeModel(reply)), 7)
     assert line in gh.issue_comments_[7][0]["body"].split("\n") and gh.checks[-1]["conclusion"] == "neutral"
+
+
+@pytest.mark.parametrize("cut_off, said", [(1, "1 of the per-file replies wasn't the JSON asked for or was"),
+                                           (2, "2 of the per-file replies weren't the JSON asked for or were")])
+def test_cut_off_per_file_replies_are_counted_in_the_right_plural(cut_off, said):
+    cut = '{"change_summary": "Adds a file.", "findings": ['
+    policy = parse_policy("review:\n  profile: large\n  lens_files: 0\n  walkthrough: false\n  parallel_calls: 1\n")
+    gh = FakeGitHub(diff=two_files())
+    # The two files' own calls come first, then the chunked review's.
+    model = FakeModel(*[cut] * cut_off, *[model_answer(findings=[])] * (3 - cut_off))
+    outcome = review_pull(context(gh, model, policy=policy), 7)
+    assert len(model.prompts) == 3 and outcome.review.salvaged_calls == 0
+    assert f"- {said} cut off; anything found after the cut is missing." in gh.issue_comments_[7][0]["body"].split("\n")
 
 
 def test_only_findings_that_will_be_kept_are_named_to_the_model(gh):
