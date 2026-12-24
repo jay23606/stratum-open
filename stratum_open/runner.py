@@ -491,8 +491,9 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
     # worse, never better (as between the calls of one review); one that reads them all replaces it.
     # After an edit it stands too, until the model reads the new text (`stale`),
     # or any edit would clear a "no". Not a "yes", which was to the old text.
-    kept = next((s for s in (fresh, state) if edited or s.said_of == said_of), publish.State())
-    stale = edited and kept.said_of != said_of or (facts.title, facts.body) != (pull.get("title") or "", pull.get("body") or "")
+    # The edit's run saves no `said_of`, and by that an ignore after it knows to keep it too.
+    kept = next((s for s in (fresh, state) if edited or s.said_of == said_of or not (reads or s.said_of) and s.head == head), publish.State())
+    stale = not reads and kept.said_of != said_of or (facts.title, facts.body) != (pull.get("title") or "", pull.get("body") or "")
     partial = not reads or incremental and any(f.path not in changed for f in sent)
     if partial and state.lost:
         problems.append("An earlier review found more than this comment has room to keep, so some of what the model found is missing here."
@@ -714,30 +715,41 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
     # does a request later, so this looks twice. The review's is then drawn again, until it stays, as after an edit: what
     # the model said stands, and a newer commit is left to its own review. The redraw's check run is newer than the early
     # one. (With a wrong `bot`, no summary is ever found.)
-    if written and (result or 0 < restore < 3):
-        try:
+    try:
+        if written and (result or 0 < restore < 3):
             mine = publish.State.decode(body)
             for _ in range(2):
                 latest, fresh = publish.current_state(gh.issue_comments(number), ctx.bot)
                 if latest is not None and _meanwhile(mine, fresh, {})[1]:
+                    # What this review never knew of, it hasn't dropped: another review found it.
+                    mine.findings += _meanwhile(fresh, state, moved)[0]
                     review_pull(replace(given, early=None), number, edited=True, again=mine, restore=restore + 1)
                     break
-        except (GitHubError, requests.RequestException) as exc:  # the review itself is posted
-            ctx.log(redact(f"couldn't check that the summary stayed: {type(exc).__name__}: {exc}"))
+        # When this run asked no model, a review may have written its summary since. This run's check run and label can then
+        # be newer than the review's, so they're drawn again from its summary.
+        elif written and not restore and state != again:
+            latest, fresh = publish.current_state(gh.issue_comments(number), ctx.bot)
+            if latest is not None and _meanwhile(fresh, publish.State.decode(body), {})[1]:
+                review_pull(replace(given, early=None), number, retry=retry, at=head, edited=edited, again=state)
+    except (GitHubError, requests.RequestException) as exc:  # the review itself is posted
+        ctx.log(redact(f"couldn't check that the summary stayed: {type(exc).__name__}: {exc}"))
     return Outcome(number, "published", findings, sorted_pr, result, body, early=early, head=head)
 
 
 def _meanwhile(fresh: publish.State, state: publish.State, moved: dict[str, str]) -> tuple[list[dict], bool]:
     """What another run found that isn't in `state`, or rates otherwise, and
     whether its summary (`fresh`) has anything new at all, since it may also
-    have read what's unread here. What it found stands as what the last review
-    found does (`settle` keeps the most severe copy). Not what it says of a
-    registry's or OSV's answer, since this run asked too. What was ignored
-    isn't news: of many ignores at once, each would start over for another."""
+    have dropped a finding or read what's unread here. What it found stands
+    as what the last review found does (`settle` keeps the most severe copy).
+    Not what it says of a registry's or OSV's answer, since this run asked
+    too. What was ignored isn't news: of many ignores at once, each would
+    start over for another."""
     known = {f.get("fingerprint"): f.get("severity") for f in state.findings}
     late = [f for f in fresh.findings if known.get(moved.get(f.get("fingerprint"), f.get("fingerprint"))) != f.get("severity") and f.get("rule") not in LOOKUP_RULES]
+    there = {moved.get(f.get("fingerprint"), f.get("fingerprint")) for f in fresh.findings}
+    dropped = any(f.get("fingerprint") not in there and f.get("rule") not in {*LOOKUP_RULES, *fresh.ignored_rules} for f in state.findings)
     aside = {"findings": [], "ignored": [], "ignored_rules": [], "triage": {}}
-    return late, bool(late) or replace(fresh, **aside) != replace(state, **aside)
+    return late, bool(late) or dropped or replace(fresh, **aside) != replace(state, **aside)
 
 
 def _follow(ctx: Context, state: publish.State, files: list[FileDiff], since: set[str] | None) -> dict[str, str]:
