@@ -7,7 +7,7 @@ from stratum_open.diff import parse_diff
 from stratum_open.engine import analyze
 from stratum_open.model import Reply, parse_json, salvage
 from stratum_open.policy import parse_policy
-from stratum_open.review import COMMAND, call_model, demention, parse, review
+from stratum_open.review import COMMAND, call_model, demention, parse, plain, review
 
 DIFF = """diff --git a/app/users.py b/app/users.py
 --- a/app/users.py
@@ -209,13 +209,37 @@ def test_the_quoted_code_tells_which_file_a_shortened_path_is():
     assert [f.path for f in result.findings] == ["web/util.py"] and result.complete
 
 
-def test_the_chunk_the_model_was_shown_tells_which_file_a_shortened_path_is():
+@pytest.mark.parametrize("root, web, code, meant", [
+    ("w = 1", "y = x / 0", "y = x / 0", "web/util.py"),
+    ("y = x / 0", "y = x / 0", "y = x / 0", "util.py"),
+    ("w = 1", "y = x / 0", "y = x / zero", "util.py"),
+    ("w = 1", "y = x / 0", "", "util.py"),
+], ids=["in-the-other", "in-both", "in-neither", "none"])
+def test_a_name_that_is_a_whole_path_means_that_file_unless_only_another_has_the_quoted_code(root, web, code, meant):
+    result = named("util.py", {"util.py": root, "web/util.py": web}, code=code)
+    assert [f.path for f in result.findings] == [meant] and result.complete
+
+
+@pytest.mark.parametrize("code", ["    check(user)", "def save(user):\n    check(user)", "    f = open(path)"], ids=["removed", "one-of-them-removed", "around-the-diff"])
+def test_code_the_file_named_shows_outside_its_new_lines_stays_with_it(code):
+    """web/util.py adds the same code, as when it moved."""
+    text = "def load(path):\n    f = open(path)\n\ndef save(user):\n    write(user)\n    done()\n"
+    diff = ("diff --git a/util.py b/util.py\n--- a/util.py\n+++ b/util.py\n@@ -4,3 +4,3 @@\n def save(user):\n-    check(user)\n     write(user)\n+    done()\n"
+            "diff --git a/web/util.py b/web/util.py\n--- a/web/util.py\n+++ b/web/util.py\n@@ -1 +1,3 @@\n def save(user):\n+    check(user)\n+    f = open(path)\n")
+    found = {"file": "util.py", "code": code, "line": 5, "severity": "high", "category": "security", "title": "Unchecked user", "detail": "The check is gone."}
+    result = review(title="t", description="", files=parse_diff(diff), policy=parse_policy("review:\n  context_lines: 10\n"), contents={"util.py": text},
+                    model=FakeModel(answer(findings=[found])))
+    assert [f.path for f in result.findings] == ["util.py"]
+
+
+@pytest.mark.parametrize("other", ["api/util.py", "util.py"])
+def test_the_chunk_the_model_was_shown_tells_which_file_a_shortened_path_is(other):
     added = "+y = x / 0\n" * 400
-    diff = "".join(f"diff --git a/{p} b/{p}\n--- a/{p}\n+++ b/{p}\n@@ -1 +1,401 @@\n x = 1\n{added}" for p in ("api/util.py", "web/util.py"))
+    diff = "".join(f"diff --git a/{p} b/{p}\n--- a/{p}\n+++ b/{p}\n@@ -1 +1,401 @@\n x = 1\n{added}" for p in (other, "web/util.py"))
     found = {"file": "util.py", "code": "y = x / 0", "line": 2, "severity": "high", "category": "bug", "title": "Division by zero", "detail": "Always fails."}
     result = review(title="t", description="", files=parse_diff(diff), policy=parse_policy("review:\n  context_tokens: 8000\n  max_chunks: 2\n"),
                     model=FakeModel(answer(findings=[]), answer(findings=[found])))
-    assert result.packed.chunk_paths == [["api/util.py"], ["web/util.py"]]
+    assert result.packed.chunk_paths == [[other], ["web/util.py"]]
     assert [f.path for f in result.findings] == ["web/util.py"] and result.complete
 
 
@@ -757,6 +781,18 @@ def test_the_verifier_is_shown_the_flagged_line_even_in_a_long_hunk():
 ])
 def test_demention_escapes_every_mention_github_would_link(text, escaped):
     assert demention(text) == escaped
+
+
+@pytest.mark.parametrize("text, shown", [
+    ("A ` here.\n\n<details> and ` there", "A ` here.\n\n&lt;details> and ` there"),  # a paragraph ends the code
+    ("- ` one\n- <details> ` two", "- ` one\n- &lt;details> ` two"),
+    ("A ` here.\n<details> and ` there", "A ` here.\n&lt;details> and ` there"),  # as does a tag that starts a line
+    ("- ` one\n- `List<String>` of @octocat", "- ` one\n- `List<String>` of ``@octocat``"),  # and what's code after it still is
+    ("a `Map<String,\nInteger>`", "a `Map<String,\nInteger>`"),
+    ("```java\nList<String> a;\n\nSet<String> b;\n```", "```java\nList<String> a;\n\nSet<String> b;\n```"),
+])
+def test_a_stray_backtick_makes_no_code_of_what_comes_after_its_paragraph(text, shown):
+    assert plain(text) == shown
 
 
 def test_a_cut_closes_the_code_span_it_opened():

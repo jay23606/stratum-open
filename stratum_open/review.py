@@ -14,8 +14,8 @@ from __future__ import annotations
 import json
 import re
 import traceback
-from dataclasses import dataclass, field
-from typing import Any, Callable, Collection
+from dataclasses import dataclass, field, replace
+from typing import Any, Callable, Mapping
 
 from stratum_open import diff as diffs
 from stratum_open.diff import FileDiff, Packed
@@ -284,8 +284,9 @@ def review(
     longest = max(system, logic_system, key=diffs.approx_tokens)
     budget = policy.review.context_tokens - diffs.approx_tokens(longest + skeleton) - OUTPUT_RESERVE_TOKENS - 450
     room = max(1000, budget)
+    wide = [widened(f, contents, policy, room - 1) for f in in_scope]  # `pack` counts one more a file
     packed = diffs.pack(
-        [widened(f, contents, policy, room - 1) for f in in_scope], room, policy.review.max_chunks,  # `pack` counts one more a file
+        wide, room, policy.review.max_chunks,
         skip=policy.ignored,
         priority=lambda f: (f.path in first) * 10**9 + (f.path in (hotspots or set())) * 1000 + f.additions + f.deletions,
         style=policy.review.diff_format, large=policy.review.large_patch,
@@ -327,7 +328,8 @@ def review(
         if logic_system:
             # An extra, like the verify pass: a failed call here leaves the chunk read.
             read.append(_ask(model, logic_system, user, policy, log, result.calls, "logic")[0] or {})
-        batches += [_kept(each.get("findings"), by_path, policy, result, packed.chunk_paths[index]) for each in read]
+        asked = {f.path: f for f in wide if f.path in packed.chunk_paths[index]}
+        batches += [_kept(each.get("findings"), by_path, policy, result, asked) for each in read]
     result.findings = _agreed(batches) if logic_system else [f for batch in batches for f in batch]
     result.findings = _fewer(result.findings)
     if policy.review.quiet:  # before the verify pass, so one claim costs one call
@@ -442,15 +444,12 @@ def read_reply(reply: Reply, call: dict[str, Any], system: str, user: str, polic
     return data, whole
 
 
-def _kept(raw_findings: Any, by_path: dict[str, FileDiff], policy: Policy, result: Any, asked: Collection[str] = ()) -> list[Finding]:
+def _kept(raw_findings: Any, by_path: dict[str, FileDiff], policy: Policy, result: Any, asked: Mapping[str, FileDiff] = {}) -> list[Finding]:
     """One answer's findings that can be used; the rest are counted in
-    `result.dropped`. `asked`: the paths in the chunk it's the answer to."""
+    `result.dropped`. `asked`: the files in the chunk it's the answer to, by path, as the model was shown them."""
     kept = []
     for raw in raw_findings if isinstance(raw_findings, list) else []:
-        paths = _match_path(_text(raw.get("file"), 300), by_path) if isinstance(raw, dict) else []
-        if len(paths) > 1:  # the chunk it was shown can tell which, or else the code it quotes
-            paths = [path for path in paths if path in asked] or paths
-            paths = [path for path in paths if _locate(_text(raw.get("code"), 2000), by_path[path], near=None)] or paths
+        paths = _meant(_text(raw.get("file"), 300), _text(raw.get("code"), 2000), by_path, asked) if isinstance(raw, dict) else []
         finding = _to_finding(raw, by_path[paths[0]]) if paths else None
         # "Update query has no WHERE clause" starts like narration too, and a missed critical one costs the most.
         if finding is not None and (_NARRATION.match(finding.title) and finding.severity != "critical" or not shown(finding, policy)):
@@ -846,6 +845,24 @@ def _match_path(name: str, by_path: dict[str, FileDiff]) -> list[str]:
     return [path for path in by_path if path.endswith("/" + name) or path == whole]
 
 
+def _meant(name: str, code: str, by_path: dict[str, FileDiff], asked: Mapping[str, FileDiff]) -> list[str]:
+    """The files a finding can be about: several when the model shortened a path to what they have in common, and neither
+    the chunk it was shown (`asked`) nor the `code` it quotes tells which. Then a file with that whole path is the one."""
+    paths = _match_path(name, by_path)
+    whole = paths[0] if len(paths) == 1 else ""
+    if whole:  # other paths can end with it
+        paths = [path for path in by_path if f"/{path}".endswith(f"/{whole}")]
+    if len(paths) > 1:
+        paths = [path for path in paths if path in asked] or paths
+        if whole in paths:  # the code can be on its removed lines, as when it moved to another, or around the diff
+            file = asked.get(whole, by_path[whole])
+            before = replace(file, hunks=[replace(hunk, lines=[replace(line, new=line.old) for line in hunk.lines]) for hunk in file.hunks])
+            if _locate(code, before, near=None):
+                return [whole]
+        paths = [path for path in paths if _locate(code, by_path[path], near=None)] or paths
+    return [whole] if whole in paths else paths
+
+
 # An @name, as GitHub would link it. GitHub links any @name that doesn't
 # follow an ASCII letter, digit or "_" (so "user@example.com" isn't one, but
 # "x-@name", "x/@name" and "é@name" are). An "_" that starts or ends italics or
@@ -920,14 +937,15 @@ def demention(text: str) -> str:
 
 
 def plain(text: str) -> str:
-    """A title or a line of text from a PR, to post or to put in a report:
-    nobody named in it is paged, as in `demention()`, and each `<` outside
-    code is written `&lt;`, so GitHub renders no HTML from it: a `<details>`
-    would fold the rest of the page, and a `</table>` would end a table."""
+    """Text from a PR or a model, to post or to put in a report: nobody named
+    in it is paged, as in `demention()`, and each `<` outside code is written
+    `&lt;`, so GitHub renders no HTML from it: a `<details>` would fold the
+    rest of the page, and a `</table>` would end a table."""
     return demention("".join(piece.replace("<", "&lt;") if kind == "text" else piece for kind, piece in _pieces(text)))
 
 
 _TICKS = re.compile(r"`+")
+_BLOCKS = re.compile(r"\n\s*\n|\n(?=[ \t]*(?:(?:[-*+]|\d+[.)]|#+)[ \t]|<))")  # between paragraphs, and before a list item, a heading or a tag
 
 
 def put_in_code(text: str, pattern: re.Pattern) -> str:
@@ -960,7 +978,9 @@ def put_in_code(text: str, pattern: re.Pattern) -> str:
 def _pieces(text: str):
     """`text` as GitHub's Markdown reads it, in order: ("code", a code span),
     ("escape", a backslash and the character it escapes) and ("text", the
-    rest). A run of backticks with no closing run of its length is text."""
+    rest). A run of backticks with no closing run of its length is text. A code
+    span ends with its paragraph or list item, so one or two backticks whose
+    closing run is past that are text too; three can be a fence."""
     start = at = 0
     while at < len(text):
         if text[at] == "\\":
@@ -968,7 +988,7 @@ def _pieces(text: str):
         elif text[at] == "`":
             run = _TICKS.match(text, at).group()
             close = next((tick for tick in _TICKS.finditer(text, at + len(run)) if tick.group() == run), None)
-            if close is None:
+            if close is None or len(run) < 3 and _BLOCKS.search(text, at, close.start()):
                 at += len(run)
                 continue
             kind, end = "code", close.end()
