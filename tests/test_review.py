@@ -1,4 +1,5 @@
 import json
+import time
 
 import pytest
 from fakes import FakeModel
@@ -150,6 +151,66 @@ def test_a_replacement_is_only_offered_where_the_quote_matched_blank_lines_and_a
     assert (finding.replacement is not None) == offered
 
 
+def one_finding(lines, start, **fields):
+    text = f"diff --git a/a.x b/a.x\nnew file mode 100644\n--- /dev/null\n+++ b/a.x\n@@ -0,0 +1,{len(lines)} @@\n" + "".join(f"+{line}\n" for line in lines)
+    data = {"file": "a.x", "line": start, "severity": "medium", "category": "bug", "title": "t", "detail": "d", **fields}
+    [finding] = review(title="t", description="d", files=parse_diff(text), policy=parse_policy(None),
+                       model=FakeModel(json.dumps({"summary": "s", "findings": [data]}))).findings
+    return finding
+
+
+@pytest.mark.parametrize("line, replacement, offered", [
+    ("return a / b", r"if not b:\n    return 0\nreturn a / b", "if not b:\n    return 0\nreturn a / b"),
+    ("return a / b", r"return a // b\n", "return a // b\n"),
+    ("\treturn a", r"\tif a {\n\t\treturn b\n\t}", "\tif a {\n\t\treturn b\n\t}"),
+    # Every quote escaped too, so a string's own "\n" came with two backslashes.
+    ("print(x)", r"if x:\n    print(\"a\\n\")", 'if x:\n    print("a\\n")'),
+    ("print(x)", r"print(\"a\", x)", 'print("a", x)'),
+    ("print(x)", r'if x:\n    print("a\n", end="")', 'if x:\n    print("a\\n", end="")'),
+    # The code's own: in a string, a regex, a code span, or where the line has one already.
+    ("print(x)", r'print("a\n    b" + x)', r'print("a\n    b" + x)'),
+    ("print(x)", r"print('\n'.join(x))", r"print('\n'.join(x))"),
+    ("a = x.split()", r"a = x.split(/\r?\n/)", r"a = x.split(/\r?\n/)"),
+    ("Ends a line.", r"Ends a line with `\n`.", r"Ends a line with `\n`."),
+    (r"map (\n -> n + 1) xs", r"map (\n -> n + 2) xs", r"map (\n -> n + 2) xs"),
+    (r"\"$1\" \\", r"\"$2\" \\", r"\"$2\" \\"),
+    ("a = x", r"return /\n/.test(x)", r"return /\n/.test(x)"),
+    ("print(x)", "# Stops before the \\n\nprint(x, end='')", "# Stops before the \\n\nprint(x, end='')"),  # it has lines of its own
+    # Not clear, so not offered.
+    ("import os", r"import os\nimport sys", None),
+    ("print(x)", r"if x:\n    print('\\n')", None),
+    ("don't(x)", r"a('b,\n    c', d)\n", None),
+    ('usage(b)"', "{name}\\n       \\", None),
+])
+def test_a_suggestion_the_model_escaped_twice_is_never_one_long_line(line, replacement, offered):
+    assert one_finding(["first", line, "last"], 2, code=line, replacement=replacement).replacement == offered
+
+
+def test_code_the_model_escaped_twice_is_found_and_says_so_of_its_suggestion():
+    finding = one_finding(["import os", "import re", 'a = "\\n"', "last"], 4, code=r"import re\na = \"\\n\"", replacement=r"import sys\nimport re")
+    assert (finding.line_start, finding.line_end, finding.replacement) == (2, 3, "import sys\nimport re")
+
+
+@pytest.mark.parametrize("words, shown", [
+    (r"It fails here.\n\n- one\n- two", "It fails here.\n\n- one\n- two"),
+    (r"Use this:\n```py\nx = 1\ny = 2\n```", "Use this:\n```py\nx = 1\ny = 2\n```"),
+    (r"Split on `\n` instead.\nIt's shorter.", "Split on `\\n` instead.\nIt's shorter."),
+    (r"Strip the trailing \n, or use '\r\n'.", r"Strip the trailing \n, or use '\r\n'."),
+    (r"It reads C:\new and C:\nightly.", r"It reads C:\new and C:\nightly."),
+])
+def test_line_breaks_the_model_escaped_twice_are_line_breaks_in_its_words(words, shown):
+    finding = one_finding(["first"], 1, detail=words, fix=words)
+    assert (finding.detail, finding.suggestion) == (shown, shown)
+    result = run(FakeModel(answer(summary=words, matches_description="no", mismatch=words)))
+    assert (result.summary, result.mismatch) == (shown, shown)
+
+
+def test_an_answer_full_of_escaped_quotes_takes_no_long_time_to_read():
+    started = time.monotonic()
+    one_finding(["first"], 1, code="first", replacement="'" + "\\'" * 30000 + r"x\n  y")
+    assert time.monotonic() - started < 5
+
+
 def test_a_quote_across_two_hunks_is_not_found():
     from stratum_open.review import _locate
     [file] = parse_diff("""diff --git a/app/a.py b/app/a.py
@@ -230,6 +291,18 @@ def test_code_the_file_named_shows_outside_its_new_lines_stays_with_it(code):
     result = review(title="t", description="", files=parse_diff(diff), policy=parse_policy("review:\n  context_lines: 10\n"), contents={"util.py": text},
                     model=FakeModel(answer(findings=[found])))
     assert [f.path for f in result.findings] == ["util.py"]
+
+
+@pytest.mark.parametrize("code", ["    check(user)", "def save(user):\n    check(user)", "    f = open(path)"], ids=["removed", "one-of-them-removed", "around-the-diff"])
+@pytest.mark.parametrize("other", ["api/util.py", "util.py"])
+def test_code_only_one_file_shows_outside_its_new_lines_tells_which_file_a_shortened_path_is(other, code):
+    text = "def load(path):\n    f = open(path)\n\ndef save(user):\n    write(user)\n    done()\n"
+    diff = (f"diff --git a/{other} b/{other}\n--- a/{other}\n+++ b/{other}\n@@ -1 +1,2 @@\n x = 1\n+y = 2\n"
+            "diff --git a/web/util.py b/web/util.py\n--- a/web/util.py\n+++ b/web/util.py\n@@ -4,3 +4,3 @@\n def save(user):\n-    check(user)\n     write(user)\n+    done()\n")
+    found = {"file": "util.py", "code": code, "line": 5, "severity": "high", "category": "security", "title": "Unchecked user", "detail": "The check is gone."}
+    result = review(title="t", description="", files=parse_diff(diff), policy=parse_policy("review:\n  context_lines: 10\n"), contents={"web/util.py": text},
+                    model=FakeModel(answer(findings=[found])))
+    assert [f.path for f in result.findings] == ["web/util.py"] and result.complete
 
 
 @pytest.mark.parametrize("other", ["api/util.py", "util.py"])
@@ -790,9 +863,49 @@ def test_demention_escapes_every_mention_github_would_link(text, escaped):
     ("- ` one\n- `List<String>` of @octocat", "- ` one\n- `List<String>` of ``@octocat``"),  # and what's code after it still is
     ("a `Map<String,\nInteger>`", "a `Map<String,\nInteger>`"),
     ("```java\nList<String> a;\n\nSet<String> b;\n```", "```java\nList<String> a;\n\nSet<String> b;\n```"),
+    # Three backticks open a block of code only where they start a line.
+    ("Use ``` here.\n\n<b> @octocat and ``` there", "Use ``` here.\n\n&lt;b> `@octocat` and ``` there"),
+    ("Use ``` here.\n- <b> @octocat ``` there", "Use ``` here.\n- &lt;b> `@octocat` ``` there"),
+    ("a ` b\r<b> ` c", "a ` b\r&lt;b> ` c"),
+    # In a table a code span ends with its cell.
+    ("| ` | <b> |\n|---|---|\n| @octocat | ` |", "| ` | &lt;b> |\n|---|---|\n| ``@octocat`` | ` |"),
+    ("| `a | b` `<b>` |\n|---|---|", "| `a | b` `&lt;b>` |\n|---|---|"),
+    ("| `List<String>` | `@Override` |\n|---|---|\n| `a \\| b` | c |", "| `List<String>` | `@Override` |\n|---|---|\n| `a \\| b` | c |"),
+    ("a - `Map<K | V>`:\n`<b>`", "a - `Map<K | V>`:\n`<b>`"),  # no table
 ])
 def test_a_stray_backtick_makes_no_code_of_what_comes_after_its_paragraph(text, shown):
     assert plain(text) == shown
+
+
+@pytest.mark.parametrize("code", [
+    "~~~\nList<String> a;\n\n@Override\n~~~",
+    "~~~~ java\nList<String> a;\n~~~\n@Override\n~~~~~",
+    "Like so:\n   ```java\n   List<String> a;\n\n   @Override\n   ```",
+    "- one\n\n  ```java\n  List<String> a;\n\n  @Override\n  ```",
+    "1. ```java\n   List<String> a;\n\n   @Override\n   ```\n2. two",
+    "> ```java\n> List<String> a;\n>\n> @Override\n> ```",
+])
+def test_a_fenced_block_is_left_as_it_is_and_what_follows_it_is_not(code):
+    assert plain(code) == code
+    assert plain(code + "\n\n<b> @octocat") == code + "\n\n&lt;b> `@octocat`"
+
+
+@pytest.mark.parametrize("text, shown", [
+    ("```\na\n````\n<b> @octocat\n```", "```\na\n````\n&lt;b> `@octocat`\n```\n```"),  # a longer fence closes it, and the last one opens another
+    ("- a\n\n  ```\n<b> @octocat\n  ```", "- a\n\n  ```\n&lt;b> `@octocat`\n  ```\n```"),  # as does the end of its list item
+    ("> ```\n<b> @octocat\n> ```", "> ```\n&lt;b> `@octocat`\n> ```"),  # and of its quote
+    ("```` ` ```` <b>\n````", "```` ` ```` &lt;b>\n````\n````"),  # with a backtick after it on its line it's a span
+    ("```java\nList<String> a;", "```java\nList<String> a;\n```"),  # never closed, it would take in what's posted after it
+    ("a ` b\n<b> ` c", "a ` b\n&lt;b> ` c"),
+])
+def test_a_fenced_block_ends_where_github_ends_it(text, shown):
+    assert plain(text) == shown
+
+
+def test_lists_in_lists_take_no_long_time_to_read():
+    started = time.monotonic()
+    plain("- " * 16000 + "x" + "\n" * 32000)
+    assert time.monotonic() - started < 5
 
 
 def test_a_cut_closes_the_code_span_it_opened():
@@ -803,6 +916,7 @@ def test_a_cut_closes_the_code_span_it_opened():
     assert close_code("like ```python @app.route('/`x`') …") == "like ```python @app.route('/`x`') …```"
     assert close_code("escape \\` in `notify @acme …") == "escape \\` in `notify @acme …`"  # the first one opens nothing
     assert close_code("cc ``@acme`") == "cc ``@acme``"  # cut inside the closing run
+    assert close_code("> ```java List<") == "> ```java List<```"  # other words come before it, so it's no fence
 
 
 # review.logic_pass: a second answer per chunk, from a prompt of its own.

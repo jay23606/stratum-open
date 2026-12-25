@@ -321,11 +321,11 @@ def review(
             continue
         read = [data]
         if index == 0 or not result.summary:
-            result.summary = demention(_text(data.get("summary"), 400))
+            result.summary = demention(_split(_text(data.get("summary"), 400)))
         answer = _text(data.get("matches_description"), 10).lower()
         if answer in ("yes", "partly", "no") and _worse(answer, result.matches_description):
             result.matches_description = answer
-            result.mismatch = demention(_text(data.get("mismatch"), 400)) if answer != "yes" else ""
+            result.mismatch = demention(_split(_text(data.get("mismatch"), 400))) if answer != "yes" else ""
         if logic_system:
             # An extra, like the verify pass: a failed call here leaves the chunk read.
             read.append(_ask(model, logic_system, user, policy, log, result.calls, "logic")[0] or {})
@@ -712,14 +712,15 @@ def _worse(answer: str, current: str) -> bool:
 def _to_finding(raw: dict[str, Any], file: FileDiff) -> Finding | None:
     # A path or a detail is written after it on one line, and a backtick left open here would open the code there.
     title = demention(close_code(_text(raw.get("title"), 120)))
-    detail = demention(_text(raw.get("detail"), 1200))
+    detail = demention(_split(_text(raw.get("detail"), 1200)))
     if not title or not detail:
         return None
     start = line_number(raw.get("line"))
     end = line_number(raw.get("end_line")) or start
     # Small models miscount even printed line numbers, so the quoted code
     # decides where a finding goes; the numbers only break ties.
-    located = _locate(_text(raw.get("code"), 2000), file, near=start)
+    code = _text(raw.get("code"), 2000)
+    located = _locate(code, file, near=start)
     quoted = located is not None
     if quoted:
         start, end, exact = located
@@ -730,6 +731,8 @@ def _to_finding(raw: dict[str, Any], file: FileDiff) -> Finding | None:
             start = end = None
     replacement = raw.get("replacement")
     replacement = replacement if isinstance(replacement, str) and replacement.strip() else None
+    if replacement is not None and quoted:  # code that's on more lines than it came in was escaped twice
+        replacement = _once(replacement, file.snippet(start, end), sure="\n" not in code and end > start)
     # A suggestion replaces the lines it sits on, so it's only offered where
     # the model showed which lines it meant: a quote that left out or added a
     # blank line would have its replacement drop or add one too. Nor is one
@@ -750,7 +753,7 @@ def _to_finding(raw: dict[str, Any], file: FileDiff) -> Finding | None:
         path=file.path,
         line_start=start,
         line_end=end if start is not None else None,
-        suggestion=demention(_text(raw.get("fix"), 600)),
+        suggestion=demention(_split(_text(raw.get("fix"), 600))),
         replacement=replacement,
         source="model",
         confidence=0.6,
@@ -791,13 +794,52 @@ def _reindent(replacement: str, file: FileDiff, start: int, end: int) -> str:
     return "\n".join(lines)
 
 
+# Where a `\n` in an answer is its own: in a string, a regex or a code span. What three quotes or backticks hold has lines.
+_OWN = re.compile(r"""(?:"{3}|'{3}|`{3})|((?<![\w<&\\])[bfruBFRU]{0,2}(["']|`{1,2})(?:\\.|(?!\2)[^\\])*\2|(?:(?<=[(,=:\[!&|?{};])|(?<==~)|(?<=\breturn))\s*/(?![*/\s])(?:\\.|[^/\\])+/)""")
+# Where it can only be a line break: before an indent, another one or the end, or between the end of a statement or a sentence and the next.
+_BREAK = re.compile(r"""(?<!\\r)(?:(?<=[^\s\\'"/|(\[])\\n(?:\\n|\\t|\s\s|$)|(?<=[(\[])\\n\s\s|(?:(?<=[.;!?,)\]}>`"'])|(?<!\b[A-Za-z]):)\\n(?=[\w`*#@}\])-]))""")
+_TWICE = re.compile(r'\\[n"]')  # what's left outside strings in code that was escaped twice
+
+
+def _bare(text: str) -> str:
+    """`text` with what can hold a `\\n` of its own blanked out."""
+    return _OWN.sub(lambda own: "x" * len(own[0]) if own[1] else own[0], text)
+
+
+def _split(text: str, sure: bool = False) -> str:
+    """`text` in lines, when the model escaped its answer twice, so that each
+    line break came as a backslash and an "n". Nothing changes when none of
+    them can only be a line break, unless the caller is `sure`."""
+    if "\n" in text or not re.search(r'\\[nt"]', text):
+        return text
+    once = re.sub(r'\\(["\\])', r"\1", text) if '\\"' in text and not re.search(r'(?<!\\)"', text) else text
+    if not sure and not _BREAK.search(_bare(once)):
+        return text
+    return re.sub(rf"{_OWN.pattern}|(^|\\n)((?:\\t)*)",
+                  lambda found: found[0] if found[3] is None else found[3].replace("\\n", "\n") + found[4].replace("\\t", "\t"), once)
+
+
+def _once(replacement: str, original: str, sure: bool) -> str | None:
+    """`replacement`, escaped once where the model did it twice, or None where
+    it can't be told whether it did: committed, it would be one wrong line."""
+    if "\n" in replacement.strip() or _TWICE.search(_bare(original)):  # it has lines, or it's how the code is written, as in Haskell's `(\\n -> n + 1)`
+        return replacement
+    code = _split(replacement, sure or '\\"' in _bare(replacement) or original.startswith("\t") and replacement.startswith("\\t"))
+    # A string can still hold line breaks that were meant, or backslashes that were doubled, and one at the end can be a string's that goes on.
+    unsure = code != replacement and (re.search(r"\\n(?:\\t|\s\s)", code) or "\\\\" in code and '"' not in code or code.endswith("\\"))
+    return None if unsure or _TWICE.search(_bare(code)) else code
+
+
 def _locate(code: str, file: FileDiff, near: int | None) -> tuple[int, int, bool] | None:
     """Where the quoted code sits on the new side of the diff, preferring
     added lines and the match nearest the line number the model gave, and
     whether it matched blank lines included."""
-    lines = code.split("\n")  # as parse_diff does
-    # As it's written first: a line of code can start like the marks the model is shown the diff with (`100 - rate`).
-    return _find(lines, file, near) or _find([_NUMBERED.sub("", line).removeprefix("+") for line in lines], file, near)
+    for text in dict.fromkeys((code, _split(code, sure=True))):  # as it's written first
+        lines = text.split("\n")  # as parse_diff does
+        # As they are first, too: a line of code can start like the marks the model is shown the diff with (`100 - rate`).
+        if found := _find(lines, file, near) or _find([_NUMBERED.sub("", line).removeprefix("+") for line in lines], file, near):
+            return found
+    return None
 
 
 def _find(lines: list[str], file: FileDiff, near: int | None) -> tuple[int, int, bool] | None:
@@ -855,12 +897,14 @@ def _meant(name: str, code: str, by_path: dict[str, FileDiff], asked: Mapping[st
         paths = [path for path in by_path if f"/{path}".endswith(f"/{whole}")]
     if len(paths) > 1:
         paths = [path for path in paths if path in asked] or paths
-        if whole in paths:  # the code can be on its removed lines, as when it moved to another, or around the diff
-            file = asked.get(whole, by_path[whole])
-            before = replace(file, hunks=[replace(hunk, lines=[replace(line, new=line.old) for line in hunk.lines]) for hunk in file.hunks])
-            if _locate(code, before, near=None):
-                return [whole]
-        paths = [path for path in paths if _locate(code, by_path[path], near=None)] or paths
+        before = []  # the code can be on a file's removed lines, as when it moved to another, or around the diff
+        for path in paths:
+            file = asked.get(path, by_path[path])
+            if _locate(code, replace(file, hunks=[replace(hunk, lines=[replace(line, new=line.old) for line in hunk.lines]) for hunk in file.hunks]), near=None):
+                before.append(path)
+        if whole in before:
+            return [whole]
+        paths = [path for path in paths if _locate(code, by_path[path], near=None)] or before or paths
     return [whole] if whole in paths else paths
 
 
@@ -941,12 +985,33 @@ def plain(text: str) -> str:
     """Text from a PR or a model, to post or to put in a report: nobody named
     in it is paged, as in `demention()`, and each `<` outside code is written
     `&lt;`, so GitHub renders no HTML from it: a `<details>` would fold the
-    rest of the page, and a `</table>` would end a table."""
-    return demention("".join(piece.replace("<", "&lt;") if kind == "text" else piece for kind, piece in _pieces(text)))
+    rest of the page, and a `</table>` would end a table. So is one that
+    starts a line in a code span, where it would end the span. A block of code
+    that's never closed is closed here, or what's posted after it would be in
+    it. `text` has to start where its line does, or a fence can't be told."""
+    shown, end = [], ""
+    for kind, piece in _pieces(text):
+        if kind == "text":
+            piece = piece.replace("<", "&lt;")
+        elif kind == "code":
+            piece = _TAG.sub(r"\1&lt;", piece)
+        elif kind == "open":
+            end = ("" if piece.endswith("\n") else "\n") + re.match(" *(`+|~+)", piece)[1]
+        shown.append(piece)
+    return demention("".join(shown) + end)
 
 
 _TICKS = re.compile(r"`+")
-_BLOCKS = re.compile(r"\n\s*\n|\n(?=[ \t]*(?:(?:[-*+]|\d+[.)]|#+)[ \t]|<))")  # between paragraphs, and before a list item, a heading or a tag
+_TAG = re.compile(r"([\r\n][ \t>]*)<")
+# What a line can start with, tabs written as spaces: a quote's mark, a list item's, a heading's, a rule or a heading's
+# underline, and a fence, after which backticks can't have another one on the line.
+_QUOTE = re.compile(r" {0,3}> ?")
+_ITEM = re.compile(r" {0,3}(?:[-*+]|(\d{1,9})[.)])(?: {1,4}(?! )| |$)")
+_HEADING = re.compile(r" {0,3}#{1,6}(?: |$)")
+_RULE = re.compile(r" {0,3}([-*_])(?: *\1){2,} *$")
+_UNDERLINE = re.compile(r" {0,3}(?:=+|-+) *$")
+_OPENING = re.compile(r" {0,3}(`{3,}(?=[^`]*$)|~{3,})")
+_TABLE = re.compile(r"[\r\n](?=[^\r\n]*[|:])(?=[^\r\n]*-)[ \t\v\f>|:-]+(?=[\r\n]|$)")  # the row under a table's heading
 
 
 def put_in_code(text: str, pattern: re.Pattern) -> str:
@@ -956,9 +1021,9 @@ def put_in_code(text: str, pattern: re.Pattern) -> str:
     loose: set[int] = set()
     at = 0
     for kind, piece in _pieces(text):
-        if kind == "code":
+        if kind in ("code", "fence"):
             coded.update(range(at, at + len(piece)))
-        elif kind == "text":
+        elif kind != "escape":
             loose.update(len(run) for run in _TICKS.findall(piece))
         at += len(piece)
     # Backticks for the new code spans, as many as no unclosed run in the text has, so none of those can close one.
@@ -977,19 +1042,29 @@ def put_in_code(text: str, pattern: re.Pattern) -> str:
 
 
 def _pieces(text: str):
-    """`text` as GitHub's Markdown reads it, in order: ("code", a code span),
+    """`text` as GitHub's Markdown reads it, in order: ("fence", a fenced block
+    of code), ("open", one that's never closed), ("code", a code span),
     ("escape", a backslash and the character it escapes) and ("text", the
-    rest). A run of backticks with no closing run of its length is text. A code
-    span ends with its paragraph or list item, so one or two backticks whose
-    closing run is past that are text too; three can be a fence."""
+    rest). A run of backticks with no closing run of its length in the same
+    paragraph, heading or list item is text. HTML isn't told from text."""
+    for kind, block in _blocks(text):
+        pieces = list(_spans(block)) if kind == "text" else [(kind, block)]
+        # In a table a code span ends with its cell, at a `|` with no backslash. Where one here goes on past that, none of them can be relied on.
+        if _TABLE.search(block) and any(kind == "code" and re.search(r"(?<!\\)(?:\\\\)*\||[\r\n]", piece) for kind, piece in pieces):
+            pieces = [("text" if kind == "code" else kind, piece) for kind, piece in pieces]
+        yield from pieces
+
+
+def _spans(block: str):
+    """The pieces of a block that isn't fenced code."""
     start = at = 0
-    while at < len(text):
-        if text[at] == "\\":
+    while at < len(block):
+        if block[at] == "\\":
             kind, end = "escape", at + 2
-        elif text[at] == "`":
-            run = _TICKS.match(text, at).group()
-            close = next((tick for tick in _TICKS.finditer(text, at + len(run)) if tick.group() == run), None)
-            if close is None or len(run) < 3 and _BLOCKS.search(text, at, close.start()):
+        elif block[at] == "`":
+            run = _TICKS.match(block, at).group()
+            close = next((tick for tick in _TICKS.finditer(block, at + len(run)) if tick.group() == run), None)
+            if close is None:
                 at += len(run)
                 continue
             kind, end = "code", close.end()
@@ -997,19 +1072,74 @@ def _pieces(text: str):
             at += 1
             continue
         if start < at:
-            yield "text", text[start:at]
-        yield kind, text[at:end]
+            yield "text", block[start:at]
+        yield kind, block[at:end]
         start = at = end
-    if start < len(text):
-        yield "text", text[start:]
+    if start < len(block):
+        yield "text", block[start:]
+
+
+def _blocks(text: str):
+    """`text` in the blocks that GitHub's Markdown divides it into, in order:
+    ("fence", ...) and ("open", ...) as in `_pieces`, and ("text", a paragraph
+    or any other block). A fence ends with the quote or list item it's in."""
+    within: list[int] = []  # the quotes (0) and list items (how far their text is indented) that the last line is in, outermost first
+    fence = ""  # what opened the block of code it's in
+    paragraph = empty = False  # whether it's a paragraph's, which the next line can go on with, and whether it's a list item with nothing in it yet
+    block = ""
+    for row in re.findall(r"[^\r\n]*(?:\r\n?|\n)|[^\r\n]+", text):
+        line, depth = row.rstrip("\r\n").expandtabs(4), 0
+        while depth < len(within):
+            if not line.strip(" "):  # a blank line goes on with list items, but not with a quote or an item that's still empty
+                rest = within[depth:]
+                depth += rest.index(0) if 0 in rest else len(rest) - empty
+                break
+            mark = re.match(" " * within[depth], line) if within[depth] else _QUOTE.match(line)
+            if not mark:
+                break
+            line = line[mark.end():]
+            depth += 1
+        inside = depth == len(within)
+        if fence and inside:
+            block += row
+            if re.fullmatch(f" {{0,3}}{fence[0]}{{{len(fence)},}} *", line):
+                yield "fence", block
+                block = fence = ""
+            continue
+        if fence:
+            yield "fence", block
+            block = fence = ""
+        opened = within[:depth]
+        while not line.startswith("    "):  # GitHub opens 100 list items in a line at most
+            on = paragraph and inside and len(opened) == depth  # it would end a paragraph, which not every list item can
+            if mark := _QUOTE.match(line):
+                opened.append(0)
+            elif len(opened) < depth + 100 and (mark := _ITEM.match(line)) and not _RULE.match(line) and not (on and (int(mark[1] or 1) != 1 or not line[mark.end():].strip(" "))):
+                opened.append(mark.end() if line[mark.end():].strip(" ") else len(mark.group().rstrip(" ")) + 1)
+            else:
+                break
+            line = line[mark.end():]
+        opening = _OPENING.match(line)
+        if paragraph and len(opened) == depth and line.strip(" ") and not opening and not _HEADING.match(line) and not _RULE.match(line):
+            block += row  # `within` stays: a paragraph's line needn't repeat the marks of what it's in
+            paragraph = not (inside and _UNDERLINE.match(line))
+            continue
+        if block:
+            yield "text", block
+        block, within, empty = row, opened, bool(opened) and not line.strip(" ") and len(opened) > depth
+        fence = opening[1] if opening else ""
+        paragraph = bool(line.strip(" ")) and not (opening or line.startswith("    ") or _HEADING.match(line) or _RULE.match(line))
+    if block:
+        yield ("text" if not fence else "fence" if within else "open"), block
 
 
 def close_code(text: str) -> str:
-    """`text`, just cut short, with the code span or block the cut left open
-    closed. The cut can go through the closing backticks too, so any at the
-    end are dropped first and written again."""
+    """`text`, just cut short, with the code span the cut left open closed. The
+    cut can go through the closing backticks too, so any at the end are dropped
+    first and written again. `plain()` closes a fenced block; none opens on the
+    first line, since other words come before it."""
     text = text.rstrip("`")
-    return text + next((run for kind, piece in _pieces(text) if kind == "text" for run in _TICKS.findall(piece)), "")
+    return text + next((run for kind, piece in _pieces("| " + text) if kind == "text" for run in _TICKS.findall(piece)), "")
 
 
 def one_line(text: str) -> str:

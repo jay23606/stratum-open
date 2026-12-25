@@ -34,11 +34,12 @@ if TYPE_CHECKING:
 KEYS = ("needs_human", "needs_work", "low_effort", "ready")
 COLORS = {"ready": "0e8a16", "needs_work": "d93f0b", "low_effort": "fbca04", "needs_human": "5319e7"}
 DESCRIPTIONS = {
-    "ready": "Stratum: evidence looks good; ready for a maintainer's review",
+    "ready": "Stratum: nothing found that needs fixing first; ready for a maintainer's review",
     "needs_work": "Stratum: the author has something to fix first",
     "low_effort": "Stratum: little evidence the change was checked",
     "needs_human": "Stratum: touches something a maintainer must look at",
 }
+OLD_READY = "Stratum: evidence looks good; ready for a maintainer's review"  # 0.3.0's; `ensure_label` rewrites it, and no other text
 # LICENSE-MIT is a document; license.go and authors_controller.rb are code, so a longer name counts only in capitals.
 _DOC_PATH = re.compile(r"(\.(md|rst|txt|adoc)$)|(^|/)docs?/|(^|/)((?-i:LICENSE|CHANGELOG|AUTHORS)[^/]*|license|changelog|authors)$", re.IGNORECASE)
 # What to take out of a description, by `sub(r"\1", ...)`: group 1 is what stays. It's a comment that never
@@ -84,7 +85,7 @@ class PRFacts:
     additions: int
     deletions: int
     paths: list[str]
-    ci: CI | None = None  # None = not known: the lookup failed
+    ci: CI | None = None  # None = not known: the lookup failed, or in a replay GitHub may have dropped it
     # None = the lookup failed, so it isn't known whether the PR links one: never read as "no linked issue".
     # One in another repository is text (`owner/repo#5`): its number alone names something else here.
     linked_issues: list[int | str] | None = field(default_factory=list)

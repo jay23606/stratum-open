@@ -170,6 +170,25 @@ def test_a_closed_pr_whose_ci_was_never_approved_is_not_ready(gh):
     assert as_dict(report)["pulls"][-1]["ci"] == "held" and json.loads(json.dumps(as_dict(report)))["pulls"][-1]["ci"] == "held"
 
 
+def test_ci_that_github_may_have_dropped_isnt_no_ci(gh):
+    def opened(days):
+        return {"created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - days * 86400))}
+
+    gh.files[POLICY] = "triage:\n  ready_min_evidence: 3\n"
+    gh.pulls.clear()
+    for number, days, ci in ((14, 500, CI.NONE), (15, 121, CI.NONE), (16, 119, CI.NONE), (17, 500, CI.PASSED)):
+        add(gh, number, **opened(days))
+        gh.ci_of[head_of(number)] = ci
+    report = replay(gh)
+    passed, young, old, oldest = report.rows
+    assert [(row.ci, row.key) for row in (passed, young, old, oldest)] == [
+        (CI.PASSED, "ready"), (CI.NONE, "low_effort"), (None, "ready"), (None, "ready")]
+    for text in (render(report), render_markdown(report), render_html(report).replace("&#x27;", "'")):
+        assert text.count("Changes tests. Its CI isn't known: GitHub lists none, and may have dropped it.") == 2
+        assert "opened more than 120 days ago, the CI isn't known" in text
+    assert [pull["ci"] for pull in json.loads(json.dumps(as_dict(report)))["pulls"]] == ["passed", "none", None, None]
+
+
 def test_replay_never_writes_to_github(gh, command):
     with pytest.raises(AssertionError):
         gh.comment(11, "the fake refuses this")
@@ -238,6 +257,8 @@ def test_a_test_the_pr_deletes_isnt_evidence(gh):
     ("A lone ` here.\n\nFixes #12\n\nand ` there; ```Closes #45``` is a span", "main", [12]),
     ("- use ` here\r\n- Fixes #12\r\n- and ` there", "main", [12]),  # nor does a span cross into another list item
     ("# A ` here\nFixes #12\n# And ` there", "main", [12]),
+    ("- a\n\n  ```\n  Closes #45\nFixes #12", "main", [12]),  # a fence ends with its list item
+    ("Use ``` here.\n\nFixes #12\n\nand ``` there", "main", [12]),
     ("Fixes #12", "release-2", []),  # GitHub links issues only from a PR into the default branch
     (None, "main", []),
 ])
@@ -455,6 +476,8 @@ HOSTILE = [
     ("a | b", "a \\| b"),
     ("Thanks @mona, /stratum review", "Thanks `@mona`, `/stratum` review"),
     ("line\nbreak\r\nand\ttab", "line break and tab"),
+    ("~~~ <b> @mona", "~~~ &lt;b> `@mona`"),  # no block of code opens in a cell
+    ("> ``` <b> @mona", "> ``` &lt;b> `@mona`"),
 ]
 
 
@@ -476,6 +499,7 @@ def test_a_title_in_a_markdown_report_can_neither_break_the_table_nor_ping_anyon
     ("odd ` #8", "odd ` ``#8``"),  # the lone backtick would close a code span of one
     ("issue#9 and x#10", "issue#9 and x#10"),  # GitHub links neither
     ("Fix #12@mona", "Fix `#12` `@mona`"),  # with the number in code, GitHub would link the name
+    ("> ~~~ #12", "> ~~~ `#12`"),
 ])
 def test_the_markdown_report_to_share_puts_every_pr_and_issue_number_in_code(gh, title, cell):
     """Pasted into an issue or a discussion, a number GitHub links adds a "mentioned this" line to that PR or issue."""

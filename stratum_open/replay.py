@@ -65,11 +65,13 @@ OUTCOMES = (MERGED, UNMERGED)
 # A replay stops when fewer requests than this are left this hour. A PR rarely
 # costs more than 65 (the diff, CI, 60 files read in full), so one that's begun can finish.
 RESERVE = 100
+# Days for which GitHub still lists every workflow run of a commit. It drops one that waited for approval and never got it
+# after about four months (benchmark/results/2026-12-23-triage-labels/protocol.md), and any other after about 400 days.
+RUNS_KEPT = 120
+CI_UNKNOWN = "Its CI isn't known: GitHub lists none, and may have dropped it."
 # The Action's job in examples/stratum.yml. A live review leaves its own job out of CI by the name
 # the runner gives it; afterwards only the example's name is known.
 ACTION_JOB = "stratum"
-# A fenced code block: up to a fence at least as long as its first, or to the end of the text.
-_FENCED = re.compile(r"^[ \t]*(`{3,}(?![^\n`]*`)|~{3,}).*?(?:^[ \t]*\1[`~]*[ \t\r]*$|\Z)", re.DOTALL | re.MULTILINE)
 # GitHub's closing keywords: "Fixes #12", "closes: owner/repo#12", "Resolved https://github.com/owner/repo/issues/12".
 _CLOSES = re.compile(
     r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?[ \t]+(?:https://github\.com/([\w.-]+/[\w.-]+)/issues/|([\w.-]+/[\w.-]+)?#)(\d+)\b",
@@ -113,7 +115,7 @@ class Row:
     evidence: list[str] = field(default_factory=list)
     score: float = 0.0
     findings: dict[str, int] = field(default_factory=dict)  # the checks' findings: rule -> how many
-    ci: CI | None = None
+    ci: CI | None = None  # None: not known, or the PR wasn't replayed
     linked_issues: list[int | str] = field(default_factory=list)
     additions: int = 0
     deletions: int = 0
@@ -208,6 +210,8 @@ def _row(ctx: Context, pull: dict, default_branch: str) -> Row:
         # GitHub's list of PRs has no sizes; the final commit's diff does.
         facts.additions, facts.deletions = sum(f.additions for f in files), sum(f.deletions for f in files)
         facts.ci = gh.ci_state_at(row.head, row.closed_at, ignore={policy.review.check_name, SARIF_TOOL, ACTION_JOB, QUEUE_JOB})
+        if facts.ci == CI.NONE and (pull.get("created_at") or "") < time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - RUNS_KEPT * 86400)):
+            facts.ci = None
         facts.linked_issues = closing_issues(pull, default_branch, gh.repo)
         agent = detect(pull, facts.paths, gh.pull_commits(row.number))
     except GitHubError as exc:
@@ -235,8 +239,8 @@ def closing_issues(pull: dict, default_branch: str, repo: str) -> list[int | str
     if ((pull.get("base") or {}).get("ref") or default_branch) != default_branch:
         return []
     # A PR template's own "fixes #123" isn't the author's, in a comment or in code: GitHub links nothing in either.
-    body = _FENCED.sub("", _HTML_COMMENT.sub(r"\1", pull.get("body") or ""))
-    body = "".join("`" if kind == "code" else piece for kind, piece in _pieces(body))
+    body = _HTML_COMMENT.sub(r"\1", pull.get("body") or "")
+    body = "".join(piece if kind in ("text", "escape") else "`" for kind, piece in _pieces(body))
     found = ((url or name or repo, int(number)) for url, name, number in _CLOSES.findall(body))
     return list(dict.fromkeys(number if where.lower() == repo.lower() else f"{where.lower()}#{number}" for where, number in found))[:10]
 
@@ -257,7 +261,8 @@ def notes(policy: Policy) -> list[str]:
         "From each PR's last push:",
         "- The diff, the paths and the size are those of the PR's final commit, and the files the checks read in full are read at that commit.",
         "- CI is that commit's check runs and statuses as they stood when the PR was closed. A job run again later doesn't count. "
-        "GitHub keeps check runs for about 400 days, so an older PR can show no CI.",
+        "GitHub drops a run that nobody approved after about four months, and any other after about 400 days. So where it lists none "
+        f"for a PR opened more than {RUNS_KEPT} days ago, the CI isn't known, and that doesn't count against the PR.",
         "- CI whose workflows were still waiting for a maintainer's approval when the PR closed (a first-time contributor's PR) "
         "counts as held, even if they were approved afterwards.",
         f"- Stratum's own check and its Action's job aren't CI, as in a live review, nor is the job that rebuilds the triage queue. "
@@ -303,7 +308,7 @@ class Column(NamedTuple):
 COLUMNS = [
     Column("Outcome", lambda policy, row: row.outcome),
     Column("Label", lambda policy, row: _label(policy, row.key)),
-    Column("Why", lambda policy, row: row.note or " ".join(row.reasons or row.evidence)),
+    Column("Why", lambda policy, row: row.note or " ".join((row.reasons or row.evidence) + [CI_UNKNOWN] * (row.ci is None))),
     Column("Checks' findings", lambda policy, row: ", ".join(f"`{rule}` {n}" for rule, n in row.findings.items()), limit=2000),
     Column("Coding agent", lambda policy, row: _agent(row)),
 ]
@@ -487,9 +492,9 @@ def _cell(text: str, limit: int, *, references: bool = True) -> str:
     text = " ".join(text.split())
     if len(text) > limit:
         text = close_code(text[:limit - 1].rstrip() + "…")
-    text = plain(text)
+    text = plain("| " + text)  # with what's before it, or it could open a block of code
     # demention() again: the name in "#12@name" isn't a mention until #12 is in code.
-    return (text if references else demention(put_in_code(text, _REFERENCE))).replace("|", "\\|")
+    return (text if references else demention(put_in_code(text, _REFERENCE)))[2:].replace("|", "\\|")
 
 
 # What GitHub links to an issue or a PR, outside code: #12, owner/repo#12, GH-12, and their URLs.
