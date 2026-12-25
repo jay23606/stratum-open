@@ -353,6 +353,14 @@ def test_a_crate_that_doesnt_build_is_a_coverage_line_not_a_finding(monkeypatch,
     assert notes == ["Clippy couldn't build the crate (`error: no such command: 'clippy'`), so its findings there are missing."]
 
 
+def test_first_line_goes_on_to_the_next_line_when_the_first_ends_in_a_colon():
+    # Go's "go: errors parsing go.mod:" says nothing; the line after it says what's wrong.
+    assert tools.first_line("go: errors parsing go.mod:\ngo.mod:5: unknown directive: foo\n") == "go: errors parsing go.mod: go.mod:5: unknown directive: foo"
+    assert tools.first_line("go: errors parsing go.mod:\n\n# a note\ngo.mod:5: unknown directive: foo") == "go: errors parsing go.mod: go.mod:5: unknown directive: foo"
+    assert tools.first_line("error: rustc 1.100.1 is not supported\n  c@0.1.0 requires rustc 1.999\n") == "error: rustc 1.100.1 is not supported"
+    assert tools.first_line("go: errors parsing go.mod:") == "go: errors parsing go.mod:"
+
+
 def test_clippy_reads_which_files_were_built_as_cargo_before_1_100_lays_them_out(monkeypatch, tmp_path):
     installed(monkeypatch, "cargo")
     paths = ["crates/a/src/lib.rs", "crates/a/src/win.rs", "crates/a/build.rs"]
