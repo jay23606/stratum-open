@@ -1156,11 +1156,11 @@ def test_what_another_run_heard_from_a_registry_meanwhile_isnt_called_fixed_with
 
 
 def test_comments_another_review_posted_and_had_no_room_to_save_stay_open():
-    diff, found = divisions(27, "It's 0 at first.")
-    pr = PR(diff, "review:\n  max_inline_comments: 100\n")
+    diff, found = divisions(45, "It's 0 at first.")
+    pr = PR(diff, "review:\n  max_inline_comments: 200\n")
     pr.midway(lambda: pr.review(*found))
     pr.review()
-    assert len(pr.threads()) == publish.MAX_STATE_FINDINGS + 1 and not any(why for _, why in pr.threads())
+    assert len(pr.threads()) == len(found) > saved(pr)[0]["model"] and not any(why for _, why in pr.threads())
 
 
 # ── a file with no diff to read ──────────────────────────────────────────
@@ -1412,6 +1412,7 @@ def test_a_review_that_cant_read_its_summary_again_is_still_posted():
     threads = pr.gh.review_threads
 
     def then_fail(number):
+        pr.gh.review_threads = threads
         fail_once(pr.gh, "issue_comments")
         return threads(number)
 
@@ -1690,6 +1691,136 @@ def test_two_reviews_of_a_commit_that_end_together_keep_what_the_second_found(su
     assert (pr.gh.labels[7], pr.gh.checks[-1]["conclusion"]) == (["triage: needs work"], "failure")
 
 
+def before(pr, call, run):
+    """Calls `run` once the next `call` is on its way, before it's done."""
+    method = getattr(pr.gh, call)
+
+    def then(*args, **kwargs):
+        setattr(pr.gh, call, method)
+        run()
+        return method(*args, **kwargs)
+
+    setattr(pr.gh, call, then)
+
+
+@pytest.mark.parametrize("model", [True, False])
+@pytest.mark.parametrize("replied, left", [([], [0]), ([1], [1]), ([0, 1], [0, 1])])
+def test_two_reviews_that_end_together_leave_one_comment_on_a_finding(model, replied, left):
+    """Neither saw the other's, as both had listed the comments before either posted. One that's been answered stays."""
+    ids, diff, policy = [], *((TOTAL, "") if model else (SHELL, "review:\n  endpoint: off\n"))
+    pr = PR(new_file("app/a.py", *diff), policy)
+
+    def review():
+        ctx = pr.ctx(DIVISION)
+        review_pull(ctx if model else dataclasses.replace(ctx, model=None), 7, full=True)
+
+    create = pr.gh.create_review
+
+    def create_review(*args):
+        create(*args)
+        ids.append(pr.gh.threads[-1]["id"])
+        if len(ids) - 1 in replied:
+            pr.gh.threads[-1]["comments"].append({"id": 0, "body": "It can't be 0.", "author": "mona"})
+
+    pr.gh.create_review = create_review
+    before(pr, "create_review", review)
+    review()
+    assert len(ids) == 2 and [t["id"] for t in pr.gh.threads] == [ids[n] for n in left]
+    assert len(pr.gh.issue_comments(7)) == 1 and not any(why for _, why in pr.threads())
+
+
+def test_a_comment_posted_twice_that_couldnt_be_deleted_goes_with_the_next_review():
+    pr = PR(new_file("app/a.py", *TOTAL))
+    before(pr, "create_review", lambda: pr.review(DIVISION, full=True))
+    fail_once(pr.gh, "delete_review_comment")
+    pr.review(DIVISION, full=True)
+    assert pr.threads() == OPEN[:1] * 2
+    pr.review()
+    assert pr.threads() == OPEN[:1]
+
+
+@pytest.mark.parametrize("call", ["review_threads", "comment"])  # it's looked at the summary once, or for the last time
+def test_two_first_reviews_that_end_together_leave_one_summary(call):
+    pr = PR(new_file("app/a.py", *TOTAL))
+    before(pr, call, lambda: pr.review(WHOLE_FILE, full=True))
+    pr.review(DIVISION, full=True)
+    *older, last = pr.gh.issue_comments(7)
+    assert [c["body"] for c in older] == [publish.OLDER_SUMMARY] * (call == "comment") and last["body"].startswith(publish.SUMMARY_MARKER)
+    pr.review()
+    assert len(pr.gh.issue_comments(7)) == 1 + len(older)
+
+
+def test_what_another_review_wrote_while_this_one_posted_its_comments_stays():
+    pr = PR(new_file("app/a.py", *TOTAL))
+    pr.review()
+    before(pr, "create_review", lambda: pr.review({**WHOLE_FILE, "severity": "critical"}, full=True))
+    pr.review(DIVISION, full=True)
+    assert {f["title"] for f in pr.state().findings} == {"No tests for this", "Division by zero"}
+    assert (pr.gh.labels[7], pr.gh.checks[-1]["conclusion"]) == (["triage: needs work"], "failure")
+
+
+def test_a_review_that_writes_its_summary_again_keeps_what_it_knew_only_from_another_ones_comment():
+    """The other's summary came after its comment, which this one had closed as nothing it knew of."""
+    pr = PR(new_file("app/a.py", *TOTAL))
+    pr.review()
+    [summary] = pr.gh.issue_comments(7)
+    older = summary["body"]
+
+    def comment():
+        pr.review(DIVISION, full=True)
+        newer, summary["body"] = summary["body"], older
+
+        def replaced():
+            summary["body"] = older
+            pr.midway(lambda: summary.update(body=newer))
+
+        after_the_summary(pr, replaced)
+
+    before(pr, "review_threads", comment)
+    pr.review(WHOLE_FILE, full=True)
+    assert {f["title"] for f in pr.state().findings} == {"No tests for this", "Division by zero"}
+    assert ("Division by zero", "") in pr.threads()
+
+
+def test_the_label_is_the_last_summarys_when_one_review_drops_what_another_keeps():
+    pr, found = PR(new_file("app/a.py", *TOTAL)), {**WHOLE_FILE, "severity": "critical"}
+    for call in ("pull", "issue_comments"):  # answers, which a later change doesn't reach
+        setattr(pr.gh, call, lambda number, read=getattr(pr.gh, call): copy.deepcopy(read(number)))
+    pr.review(found)
+    before(pr, "review_threads", lambda: pr.review(full=True))
+    pr.review(found, full=True)
+    assert (pr.state().triage["key"], pr.gh.labels[7]) == ("needs_work", ["triage: needs work"])
+
+
+def test_a_review_that_writes_its_summary_again_keeps_what_another_one_found():
+    """An ignore's late write replaced the first's, and the second ended before the first had written its own again."""
+    pr = PR(new_file("app/a.py", *TOTAL))
+    pr.review()
+    summary = copy.deepcopy(pr.gh.issue_comments(7)[-1])
+
+    def replaced():
+        pr.gh.edit_comment(summary["id"], summary["body"])
+        pr.midway(lambda: pr.review({**WHOLE_FILE, "severity": "critical"}, full=True))
+
+    after_the_summary(pr, replaced)
+    pr.review(DIVISION, full=True)
+    assert {f["title"] for f in pr.state().findings} == {"No tests for this", "Division by zero"}
+    assert (pr.gh.labels[7], pr.gh.checks[-1]["conclusion"]) == (["triage: needs work"], "failure")
+
+
+def test_an_edit_sorts_a_pr_with_no_model_after_an_ignores_late_write_undid_its_review():
+    """The ignore's own redraw comes after that write, and reads all that the review did."""
+    pr = PR(new_file("app/a.py", *SHELL), "review:\n  endpoint: off\n")
+    ctx = dataclasses.replace(pr.ctx(), model=None)
+    review_pull(ctx, 7)
+    older = copy.deepcopy(pr.gh.issue_comments(7)[-1])
+    pr.push(new_file("app/a.py", *SHELL, "print(1)"), "app/a.py")
+    review_pull(ctx, 7)
+    pr.gh.edit_comment(older["id"], older["body"])
+    review_pull(ctx, 7, retry=False)
+    assert pr.state().reviewed == pr.gh.pulls[7]["head"]["sha"] and review_pull(ctx, 7, edited=True).status == "published"
+
+
 def test_a_comment_the_summary_doesnt_know_is_closed_when_its_ignored():
     pr = PR(new_file("app/a.py", *TOTAL))
     pr.review(DIVISION)
@@ -1910,6 +2041,15 @@ def test_the_models_findings_have_the_first_places_in_the_state():
     assert "model:returns-the-wrong-name" in rules and "code/shell" in rules
 
 
+def test_every_finding_that_fits_stays_when_nobody_can_read_its_file():
+    diff, found = divisions(34, "It's 0 at first.")
+    pr = PR(diff)
+    pr.review(*found)
+    assert saved(pr) == ({"model": len(found)}, False)
+    pr.push("".join(unsent(f["file"]) for f in found[::3]), *(f["file"] for f in found[::3]))
+    assert len(pr.review()[0]) == len(found) == 102 and "may be missing" not in pr.gh.issue_comments(7)[-1]["body"]
+
+
 def test_a_comment_with_no_room_for_all_findings_drops_the_other_checks_first():
     diff, found = divisions(15, "The count is 0 on the first run. " * 12)
     diff += new_file("app/b.py", "def pack():", *shells(30))
@@ -1923,7 +2063,7 @@ def test_a_comment_with_no_room_for_all_findings_drops_the_other_checks_first():
 
 def test_the_summary_says_when_some_of_the_models_findings_had_no_room_until_all_is_read_again():
     missing = "An earlier review found more than this comment has room to keep, so some of what the model found is missing here."
-    for files, detail in ((20, "The count is 0 on the first run. " * 12), (27, "It's 0 at first.")):  # too long, too many
+    for files, detail in ((20, "The count is 0 on the first run. " * 12), (45, "It's 0 at first.")):  # long ones, and short ones
         diff, found = divisions(files, detail)
         pr = PR(diff + new_file("z.txt", "z"))
         assert len(pr.review(*found)[0]) == len(found) and missing not in pr.gh.issue_comments(7)[-1]["body"]
@@ -1932,6 +2072,7 @@ def test_the_summary_says_when_some_of_the_models_findings_had_no_room_until_all
             context = pr.ctx()
             context.model = None  # a full review, but nobody reads anything
             review_pull(context, 7, full=True)
+            assert missing + "\n" in pr.gh.issue_comments(7)[-1]["body"]  # and a command wouldn't change that
             kept = len(pr.review()[0])
             assert kept < len(found) and missing + " Comment `/stratum review`" in pr.gh.issue_comments(7)[-1]["body"]
             pr.push(diff + new_file("z.txt", f"z{n}") + unsent("y.py"), "z.txt", "y.py")
@@ -1957,15 +2098,15 @@ def test_nothing_is_called_missing_when_only_what_the_checks_find_again_had_no_r
     assert pr.review() == first and "missing" not in pr.gh.issue_comments(7)[-1]["body"]
 
 
-@pytest.mark.parametrize("others, found, kept", [
-    (new_file("app/a.py", "def pack():", *shells(publish.MAX_STATE_FINDINGS - 1)), [], None),  # too long for the comment
-    (*divisions(27, "It's 0 at first."), {"model": publish.MAX_STATE_FINDINGS}),  # too many
+@pytest.mark.parametrize("others, found", [
+    (new_file("app/a.py", "def pack():", *shells(publish.MAX_STATE_FINDINGS)), []),  # past the most that are looked at, too
+    divisions(45, "It's 0 at first."),
 ])
-def test_the_summary_says_when_a_finding_on_a_file_nobody_can_read_may_be_lost(others, found, kept):
+def test_the_summary_says_when_a_finding_on_a_file_nobody_can_read_may_be_lost(others, found):
     deploy = new_file("z/deploy.py", *SHELL)
     pr = PR(deploy + others)
     pr.review(*found)
-    assert saved(pr) == (kept or saved(pr)[0], True)
+    assert saved(pr)[1]
     for _ in range(2):
         pr.push(unsent("z/deploy.py"), "z/deploy.py")
         assert pr.review() == ([], READY, "neutral")

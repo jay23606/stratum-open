@@ -438,13 +438,29 @@ def test_a_muted_rule_closes_its_threads(gh, tmp_path):
 
 def test_the_lines_for_the_queue_leave_the_summary_before_any_finding_does():
     summary = publish.Summary(findings=[], inline=set(), policy=parse_policy(None), model_name=None)
-    found = [{"title": f"Finding {n}", "source": "model", "detail": "x" * 480} for n in range(publish.MAX_STATE_FINDINGS)]
+    found = [{"title": f"Finding {n}", "source": "model", "detail": "x" * 480} for n in range(80)]
     for findings, kept in ((found[:60], True), (found, False)):
         state = publish.State(findings=list(findings), triage={"key": "ready", "lines": "0123abcd" * 1000})
         body = publish.render_summary(summary, state)
         left = publish.State.decode(body)
         assert len(body) <= publish.COMMENT_LIMIT and body.startswith(publish.SUMMARY_MARKER)
         assert left.findings == findings and not left.cut and left.triage["key"] == "ready" and bool(left.triage["lines"]) == kept
+
+
+@pytest.mark.parametrize("notes", [[], ["A note on the project's history, of some length. " * 5] * 40])
+def test_the_state_keeps_as_many_findings_as_fit_in_the_comment(notes):
+    summary = publish.Summary(findings=[], inline=set(), policy=parse_policy(None), model_name=None, notes=notes)
+    found = [{"title": f"Finding {n:03}", "source": "check", "detail": "x" * 200} for n in range(400)]
+    text = len(publish.render_summary(summary, publish.State())) - len(publish.State().encode())
+    for n in range(100, 400, 30):
+        body = publish.render_summary(summary, state := publish.State(findings=found[:n]))
+        left, room = publish.State.decode(body), publish.COMMENT_LIMIT - max(text, publish.MIN_TEXT)
+        assert left.findings == found[:len(left.findings)] and (left.cut, left.lost) == (len(left.findings) < n, False)
+        assert len(state.encode()) <= room and (not left.cut or len(publish.State(findings=found[:len(left.findings) + 1]).encode()) > room - 20)
+        for rule in range(60):  # ignores that come before the next redraw: GitHub refuses a longer comment
+            left.ignored_rules.append(f"model:a-rule-of-some-length-{rule}")
+            body = publish.replace_state(body, left)
+        assert len(body) <= publish.COMMENT_LIMIT and publish.State.decode(body).ignored_rules == left.ignored_rules
 
 
 @pytest.mark.parametrize("key, shown", [("needs_work", True), ("low_effort", True), ("ready", False), ("needs_human", False)])
@@ -1383,7 +1399,7 @@ def test_an_edited_title_or_description_has_the_model_asked_again(key, answer, v
     gh.pulls[7][key] += "."
     # An ignore asks the model nothing, and doesn't settle it for the runs after it.
     handle(context(gh, FakeModel()), *comment_event("/stratum ignore model:dead-code", login="mona"))
-    assert said(gh) == SAID_NOTHING
+    assert said(gh) == SAID_NO and EDITED in gh.issue_comments_[7][0]["body"]
     model = FakeModel(answer)
     for _ in range(2):  # CI finished, twice
         review_pull(context(gh, model), 7, at="a" * 40)
@@ -1518,6 +1534,117 @@ def test_an_ignore_after_an_edit_keeps_a_no_until_the_model_reads_the_new_text_o
     gh.compare[("a" * 40, "b" * 40)] = ["app/util.py"]
     gh.move_head(7, "b" * 40, CLEAN.replace("int(x)", "float(x)"))
     handle(context(gh, FakeModel()), *ignore)
+    assert said(gh) == SAID_NOTHING
+
+
+@pytest.mark.parametrize("sorted_at_once", [True, False], ids=["the edit's run", "no run for the edit"])
+@pytest.mark.parametrize("answer, label, verdict", [(NO, "triage: needs work", "no"), (YES, "triage: ready", "")])
+def test_a_review_the_model_gives_no_verdict_in_doesnt_count_as_one_that_read_the_new_text(answer, label, verdict, sorted_at_once):
+    gh = FakeGitHub(diff=CLEAN, permissions={"mona": "write"})
+    review_pull(context(gh, FakeModel(answer)), 7)
+    gh.pulls[7]["body"] = "Something else entirely, in more than forty characters."
+    if sorted_at_once:
+        edit(gh)
+    model = FakeModel(DOWN_REPLY, "Looks fine.", "Looks fine.")
+    for asked in (1, 2, 3, 3):  # after two answers of no use the file isn't sent again, and an ignore doesn't change that
+        review_pull(context(gh, model), 7, at="a" * 40)
+        handle(context(gh, FakeModel()), *comment_event("/stratum ignore model:dead-code", login="mona"))
+        assert len(model.prompts) == asked and gh.labels[7] == [label] and said(gh)[2][1] == verdict
+        assert (EDITED in gh.issue_comments_[7][0]["body"]) == (verdict == "no")
+    review_pull(context(gh, FakeModel(DOWN_REPLY)), 7, full=True)
+    assert gh.labels[7] == [label] and said(gh)[2][1] == verdict
+    review_pull(context(gh, FakeModel(YES)), 7, full=True)
+    assert said(gh) == SAID_YES and EDITED not in gh.issue_comments_[7][0]["body"]
+
+
+@pytest.mark.parametrize("chunked, verdict", [(DOWN_REPLY, "no"), (YES, "yes")])
+def test_only_the_chunked_reviews_answer_is_a_verdict_on_the_new_text(chunked, verdict):
+    per_file, walk = json.dumps({"change_summary": "Converts.", "findings": []}), json.dumps({"summary": "Converts.", "walkthrough": "It converts."})
+    gh, policy = FakeGitHub(diff=CLEAN), parse_policy("review:\n  profile: large\n  lens_files: 0\ntriage:\n  enabled: true\n")
+    review_pull(context(gh, FakeModel(per_file, NO, walk), policy), 7)
+    gh.pulls[7]["body"] = "Something else entirely, in more than forty characters."
+    review_pull(context(gh, FakeModel(per_file, chunked, walk), policy), 7)
+    assert said(gh)[2][1] == verdict and gh.labels[7] == ["triage: needs work" if verdict == "no" else "triage: ready"]
+
+
+@pytest.mark.parametrize("policy", ["review:\n  endpoint: off\ntriage:\n  enabled: true\n", "triage:\n  enabled: true\n"], ids=["off", "none"])
+def test_with_no_model_any_more_a_review_drops_a_no_about_the_old_text_as_the_summary_says(policy):
+    from stratum_open.gitlab.api import gitlab_body
+
+    gh = FakeGitHub(diff=CLEAN, permissions={"mona": "write"})
+    review_pull(context(gh, FakeModel(NO)), 7)
+    ctx, review = context(gh, None, parse_policy(policy)), comment_event("/stratum review", login="mona")
+    handle(ctx, *review)
+    assert said(gh) == SAID_NO and EDITED not in gh.issue_comments_[7][0]["body"]  # it's still about this text
+    gh.pulls[7]["body"] = "Something else entirely, in more than forty characters."
+    for how in ({"edited": True}, {"retry": False}, {"at": "a" * 40}):
+        review_pull(ctx, 7, **how)
+        body = gh.issue_comments_[7][0]["body"]
+        assert said(gh) == SAID_NO and "Push a commit, or comment `/stratum review`, to drop that, as no model is asked about this PR any more." in body
+        assert "Push a commit to drop that," in gitlab_body(body)
+    handle(ctx, *review)
+    assert said(gh) == SAID_NOTHING and EDITED not in gh.issue_comments_[7][0]["body"]
+    model = FakeModel(YES)
+    review_pull(context(gh, model), 7, at="a" * 40)  # and on again
+    assert said(gh) == SAID_YES and len(model.prompts) == 1
+
+
+def test_a_push_asks_for_the_verdict_the_model_didnt_give_on_the_new_text():
+    """It had read every file and only left the verdict out, so nothing but that is due."""
+    gh = FakeGitHub(diff=CLEAN)
+    review_pull(context(gh, FakeModel(NO)), 7)
+    gh.pulls[7]["body"] = "Something else entirely, in more than forty characters."
+    model = FakeModel(json.dumps({"summary": "Converts.", "findings": []}))
+    for _ in range(2):
+        review_pull(context(gh, model), 7, at="a" * 40)
+        assert said(gh)[2][1] == "no" and len(model.prompts) == 1
+    gh.compare[("a" * 40, "b" * 40)] = []
+    gh.move_head(7, "b" * 40)  # the same diff
+    review_pull(context(gh, FakeModel(NO)), 7)
+    assert said(gh) == SAID_NO and EDITED not in gh.issue_comments_[7][0]["body"]
+
+
+def test_a_review_drops_an_old_no_when_the_model_isnt_sent_the_file_any_more():
+    gh = FakeGitHub(diff=CLEAN, permissions={"mona": "write"})
+    review_pull(context(gh, FakeModel(NO)), 7)
+    ctx = context(gh, FakeModel(), parse_policy("review:\n  ignore_paths: ['app/**']\ntriage:\n  enabled: true\n"))
+    review_pull(ctx, 7, at="a" * 40)
+    assert said(gh) == SAID_NO and "to drop that, as no model is asked about this PR any more." in gh.issue_comments_[7][0]["body"]
+    handle(ctx, *comment_event("/stratum review", login="mona"))
+    assert said(gh) == SAID_NOTHING and EDITED not in gh.issue_comments_[7][0]["body"]
+
+
+def test_a_no_outlasts_an_edit_when_the_unread_files_are_too_many_to_list(monkeypatch):
+    monkeypatch.setattr("stratum_open.runner.MAX_UNREAD_BYTES", 5)  # the state then keeps the old head, here none
+    gh = FakeGitHub(diff=two_files())
+    review_pull(context(gh, FakeModel(NO, DOWN), policy=SPLIT), 7)
+    gh.pulls[7]["body"] = "Something else entirely, in more than forty characters."
+    review_pull(context(gh, FakeModel(DOWN_REPLY), policy=SPLIT), 7)
+    assert publish.State.decode(gh.issue_comments_[7][0]["body"]).head == "" and said(gh)[2] == SAID_NO[2]
+
+
+@pytest.mark.parametrize("answers, run, verdict", [([YES], {"full": True}, "yes"), (["Looks fine."] * 2, {"at": "a" * 40}, "no")])
+def test_a_verdict_on_the_text_as_it_is_goes_before_one_on_an_older_text(answers, run, verdict):
+    """An ignore that read the summary before the reviews of the new text wrote it, and wrote it after, puts back the one before."""
+    gh = FakeGitHub(diff=CLEAN)
+    review_pull(context(gh, FakeModel(NO)), 7)
+    before = gh.issue_comments_[7][0]["body"]
+    gh.pulls[7]["body"] = "Something else entirely, in more than forty characters."
+    for answer in answers:
+        review_pull(context(gh, FakeModel(answer)), 7)
+    linked = gh.linked_issues
+    gh.linked_issues = lambda number: (gh.edit_comment(gh.issue_comments_[7][0]["id"], before), linked(number))[1]
+    review_pull(context(gh, FakeModel(DOWN_REPLY)), 7, **run)
+    assert said(gh)[2][1] == verdict
+
+
+def test_a_no_about_another_base_doesnt_outlast_a_review_the_model_doesnt_answer():
+    gh = FakeGitHub(diff=CLEAN)
+    gh.pulls[7]["base"] = {"ref": "main"}
+    review_pull(context(gh, FakeModel(NO)), 7)
+    gh.pulls[7]["base"] = {"ref": "release"}
+    gh.move_head(7, "a" * 40, two_files())  # the same commit
+    review_pull(context(gh, FakeModel(DOWN_REPLY)), 7)
     assert said(gh) == SAID_NOTHING
 
 
@@ -2268,13 +2395,54 @@ def test_a_finding_that_fits_several_files_is_named_until_it_can_be_placed():
     reply = model_answer([{"file": "util.py", "code": "y = x / 0", "line": 2, "severity": "high", "category": "bug",
                            "title": "Division by zero", "detail": "It always fails."}] * 2)
     line = "- Left out, because the model's name for the file fits several changed ones: Division by zero (`util.py`)."
+
+    def named():
+        return gh.issue_comments_[7][0]["body"].split("\n").count(line) == 1 and gh.checks[-1]["conclusion"] == "neutral"
+
     review_pull(context(gh, FakeModel(reply)), 7)
-    assert line in gh.issue_comments_[7][0]["body"].split("\n") and gh.checks[-1]["conclusion"] == "neutral"
+    assert named()
     # A push that changes only the other file doesn't make them read.
     gh.compare[("a" * 40, "b" * 40)] = ["app.py"]
     gh.move_head(7, "b" * 40)
     review_pull(context(gh, FakeModel(reply)), 7)
-    assert line in gh.issue_comments_[7][0]["body"].split("\n") and gh.checks[-1]["conclusion"] == "neutral"
+    assert named()
+    # Nor does an ignore, an edit, or CI finishing, whether the model is down, says the same or isn't sent them again.
+    for answer, how in [(DOWN, {"retry": False}), (DOWN, {"edited": True}), (DOWN, {}), (reply, {}), (reply, {})]:
+        review_pull(context(gh, FakeModel(answer)), 7, **how)
+        assert named(), how
+    # What it says once it has read them again takes its place.
+    review_pull(context(gh, FakeModel(reply.replace("Division by zero", "Divides by zero"))), 7, full=True)
+    assert line.replace("Division", "Divides") in gh.issue_comments_[7][0]["body"].split("\n")
+    review_pull(context(gh, FakeModel(model_answer([]))), 7, full=True)
+    assert "Left out" not in gh.issue_comments_[7][0]["body"] and gh.checks[-1]["conclusion"] == "success"
+
+
+@pytest.mark.parametrize("off", [True, False])
+def test_a_finding_that_fits_several_files_goes_with_the_next_review_once_the_model_is_off(off):
+    gh = FakeGitHub(diff=two_files())
+    gh.comment(7, publish.SUMMARY_MARKER + "\n" + publish.State(head="a" * 40, reviewed="a" * 40, unread=["app/alpha.py"], unplaced={
+        "Division by zero (`a.py`)": "app/alpha.py", "One on a file read since (`b.py`)": "app/beta.py"}).encode())
+    for how, left in [({"retry": False}, ["Division by zero (`a.py`)"]), ({}, [] if off else ["Division by zero (`a.py`)"])]:
+        review_pull(context(gh, None if off else FakeModel(DOWN)), 7, **how)
+        assert list(publish.State.decode(gh.issue_comments_[7][0]["body"]).unplaced) == left
+
+
+def test_the_findings_that_fit_several_files_leave_room_in_the_summary():
+    names = [f"Finding {n:03} (`a.py`)" for n in range(200)]
+    gh = FakeGitHub(diff=two_files())
+    gh.comment(7, publish.SUMMARY_MARKER + "\n" + publish.State(
+        head="a" * 40, reviewed="a" * 40, unread=["app/alpha.py"], unplaced=dict.fromkeys(names, "app/alpha.py")).encode())
+    review_pull(context(gh, FakeModel()), 7, retry=False)
+    body = gh.issue_comments_[7][0]["body"]
+    kept = list(publish.State.decode(body).unplaced)
+    assert 10 < len(kept) < 100 and kept == names[:len(kept)] and "; and 190 more." in body
+
+
+@pytest.mark.parametrize("saved", [None, "text", ["a"], 3])
+def test_a_state_with_no_list_of_findings_that_fit_several_files_is_read(saved):
+    old = {"head": "a" * 40, "ignored": ["f" * 12], **({} if saved is None else {"unplaced": saved})}
+    state = publish.State.decode(f"<!-- stratum:state {base64.b64encode(json.dumps(old).encode()).decode()} -->")
+    assert (state.unplaced, state.ignored) == ({}, ["f" * 12])
 
 
 @pytest.mark.parametrize("cut_off, said", [(1, "1 of the per-file replies wasn't the JSON asked for or was"),

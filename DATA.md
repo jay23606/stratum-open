@@ -20,12 +20,15 @@ the last review's findings (title, detail, file, lines, the code they're on,
 and whether there was room for all of them, and for all of the model's), of
 what the model said about the PR as a whole
 (its summary, whether the change matches its description, and if not, why, with
-a hash of the title, description and diff it said it about),
+a hash of the title, description and diff it said it about, or was asked about
+since without a verdict),
 of what a maintainer ignored, of the paths of the files past the review's size
 limit and of those the model read only in part, as too big for one call (as many
 as fit, and how many more there are), which the summary goes on naming, and of
 the paths of any files the model hasn't read yet, each with how many reviews of
-the commit got no usable answer for it, and of the profile the review used.
+the commit got no usable answer for it, of the title of each finding whose file
+name fits several changed files, with that name and the first of the files (as
+many as fit), and of the profile the review used.
 That's how the next push reviews only what changed, plus those files (or
 everything, once the base branch is another one), how
 sorting an unchanged PR again keeps the model's verdict, how an edited title or

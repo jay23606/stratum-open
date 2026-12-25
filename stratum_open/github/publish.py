@@ -25,6 +25,7 @@ from stratum_open.util import count, in_code
 
 CHECK_NAME = "Stratum"
 SUMMARY_MARKER = "<!-- stratum:summary -->"
+OLDER_SUMMARY = "Two of Stratum's reviews ended at the same moment. Its summary of this PR is in a later comment."
 RESOLVED_MARKER = "<!-- stratum:resolved -->"
 # The last one in a comment: Stratum writes its own after the text it quotes.
 _STATE = re.compile(r"<!-- stratum:state ([A-Za-z0-9+/=]+) -->(?![\s\S]*<!-- stratum:state )")
@@ -32,11 +33,12 @@ _FINDING = re.compile(r"<!-- stratum:finding ([0-9a-f]{12}) (\S+) -->(?![\s\S]*<
 # A fence that opens a suggestion block, which GitHub offers to commit. Only
 # where a run of backticks or tildes starts, so the search stays linear.
 _SUGGESTION = re.compile(r"((?<!`)`{3,}|(?<!~)~{3,})([ \t]*)suggestion", re.IGNORECASE)
-MAX_STATE_FINDINGS = 80
+MAX_STATE_FINDINGS = 220  # of the checks', the most to save: as each takes 290 characters or more, `_fit` always leaves some out first
 MAX_LISTED = 15
 QUIET_SHOWN = 5  # `review.quiet`: the model's findings in view at most, on the lines or in the summary; the rest are folded
 QUIET_NOTES = 3  # ... and the history notes shown; the rest go under "What was reviewed"
 COMMENT_LIMIT = 65000
+MIN_TEXT = 4000  # characters of a comment that the state leaves to its text, which may be longer in the next one that carries it
 MAX_ANNOTATIONS = 500  # on the check run, the most severe first: each 50 are a request, and a repo's Actions token has 1,000 an hour
 LABEL = {"critical": "Critical", "high": "High", "medium": "Medium", "low": "Low"}
 # How every inline comment of Stratum's starts: with its severity, or struck through once it's closed.
@@ -86,11 +88,12 @@ def render_early(summary: Summary, state: State, raw_state: str, early: Early) -
     """The summary the checks post before the model has run. It carries the
     last review's state as it was, byte for byte, so the full review reads
     the same state as it would without this post. When that leaves too little
-    room, the end of the list of findings is cut off."""
+    room, the end of the list of findings is cut off, and then that of the rest."""
     body = render_summary(summary, replace(state))
     found, pending, rest = body[: body.rfind("\n<!-- stratum:state ")].partition("\n\n**The model's review:** ")
-    rest = pending + rest + "\n" + early.encode() + "\n" + (raw_state or State().encode())
-    return found[: COMMENT_LIMIT - len(rest)] + rest
+    rest, end = pending + rest, "\n" + early.encode() + "\n" + (raw_state or State().encode())
+    room = COMMENT_LIMIT - len(end)
+    return (found[: max(len(SUMMARY_MARKER) + 1, room - len(rest))] + rest)[:room] + end
 
 
 def stopped_body(body: str) -> str | None:
@@ -106,7 +109,7 @@ def stopped_body(body: str) -> str | None:
 class State:
     head: str = ""  # the last commit reviewed; the model read it all except `unread`
     # The commit the last review was for. `head` stays at an older one when `unread` is too long to keep, and moves
-    # with a redraw (an ignore's), which isn't a review.
+    # with a redraw (an ignore's), which isn't a review unless no model is on.
     reviewed: str = ""
     base: str = ""  # the base branch of the diff read up to `head`; "" in an older release's state
     # The model's findings, and the checks' that take a registry's or OSV's answer, with "snippet". Then, with "covered", those
@@ -118,7 +121,8 @@ class State:
     # release wrote it, which doesn't say.
     lost: bool | None = False
     # What the model said of the PR as a whole, as in `Summary`; "" when it hasn't answered. `said_of`: a hash
-    # of what it said it of (the title, the description, and the diff of the files it can be sent).
+    # of what it said it of (the title, the description, and the diff of the files it can be sent), with a "?" when it
+    # was asked about that and gave no verdict, so the one here is on an older title or description.
     said_of: str = ""
     model_summary: str = ""
     matches_description: str = ""
@@ -134,18 +138,14 @@ class State:
     clipped: list[str] = field(default_factory=list)  # paths the model has read only in part, as too big for one call
     omitted: list[str] = field(default_factory=list)  # paths the model hasn't read, as past the review's size limit
     omitted_more: int = 0  # about how many more of both there are, that had no room
+    unplaced: dict[str, str] = field(default_factory=dict)  # the model's findings left out as on a file name that fits several, each with the first of those files
     profile: str = ""  # `review.profile` as the review ran with it, for a run that can't ask the model its size
 
     def tries_by_path(self) -> dict[str, int]:
         return dict(zip(self.unread, self.tries)) if len(self.tries) == len(self.unread) else {}
 
     def encode(self) -> str:
-        data = asdict(self)
-        data["findings"] = data["findings"][:MAX_STATE_FINDINGS]
-        # In UTF-8, since escapes take up to three times the room and names from the PR in here could then fill the
-        # comment. A lone surrogate has no UTF-8 form, so it stays an escape.
-        raw = json.dumps(data, separators=(",", ":"), ensure_ascii=False).encode("utf-8", "backslashreplace")
-        return f"<!-- stratum:state {base64.b64encode(raw).decode('ascii')} -->"
+        return f"<!-- stratum:state {base64.b64encode(_json(asdict(self))).decode('ascii')} -->"
 
     @classmethod
     def decode(cls, body: str) -> State:
@@ -173,10 +173,35 @@ class State:
                 clipped=[str(x) for x in data.get("clipped", []) if isinstance(x, str)],
                 omitted=[str(x) for x in data.get("omitted", []) if isinstance(x, str)],
                 omitted_more=int(data.get("omitted_more") or 0),
+                unplaced={str(k): str(v) for k, v in data["unplaced"].items()} if isinstance(data.get("unplaced"), dict) else {},
                 profile=str(data.get("profile") or ""),
             )
         except (ValueError, TypeError, AttributeError):
             return cls()
+
+
+def _json(data: dict[str, Any]) -> bytes:
+    # In UTF-8, since escapes take up to three times the room and names from the PR in here could then fill the
+    # comment. A lone surrogate has no UTF-8 form, so it stays an escape.
+    return json.dumps(data, separators=(",", ":"), ensure_ascii=False).encode("utf-8", "backslashreplace")
+
+
+def _fit(body: str, state: State) -> str:
+    """The state as it's written in a summary, with what there's no room for next to `body` taken out of it: the lines
+    for the queue, and then the last findings."""
+    room = COMMENT_LIMIT - max(len(body), MIN_TEXT) - 1
+    encoded = state.encode()
+    if len(encoded) > room and state.triage.get("lines"):
+        state.triage = {**state.triage, "lines": ""}
+        encoded = state.encode()
+    while len(encoded) > room and state.findings:
+        over, state.cut = (len(encoded) - room) * 3 // 4, True  # base64 has 4 characters for 3 bytes
+        while over >= 0 and state.findings:
+            *state.findings, dropped = state.findings
+            over -= len(_json(dropped)) + 1
+            state.lost = dropped.get("source") == "model" and not dropped.get("covered") or state.lost
+        encoded = state.encode()
+    return encoded
 
 
 def state_text(body: str) -> str:
@@ -186,9 +211,9 @@ def state_text(body: str) -> str:
 
 
 def replace_state(body: str, state: State) -> str:
-    if _STATE.search(body):
-        return _STATE.sub(lambda _: state.encode(), body)
-    return body + "\n" + state.encode()
+    match = _STATE.search(body)
+    before, after = (body[:match.start()], body[match.end():]) if match else (body + "\n", "")
+    return before + _fit(before + after, state) + after
 
 
 def state_finding(finding: Finding, snippet: str) -> dict[str, Any]:
@@ -204,9 +229,18 @@ def find_summary(comments: list[dict], bot: str) -> dict | None:
     never trusted, even if they copy the marker. With the Action, other
     workflows post under the same login and may quote a PR's title, so the
     marker counts only where Stratum writes it: first, on a line of its own."""
+    return next(reversed(_summaries(comments, bot)), None)
+
+
+def _summaries(comments: list[dict], bot: str) -> list[dict]:
     first = (SUMMARY_MARKER + "\n", SUMMARY_MARKER + "\r\n")  # \r\n once someone has edited the comment on GitHub
-    mine = [c for c in comments if _is_bot(c, bot) and (c.get("body") or "").startswith(first)]
-    return mine[-1] if mine else None
+    return [c for c in comments if _is_bot(c, bot) and (c.get("body") or "").startswith(first)]
+
+
+def retire_summaries(gh: GitHub, comments: list[dict], bot: str) -> None:
+    """Two first reviews that end together each post a summary. Only the last is read and kept up to date."""
+    for older in _summaries(comments, bot)[:-1]:
+        gh.edit_comment(older["id"], OLDER_SUMMARY)
 
 
 def unmarked(text: str) -> str:
@@ -335,6 +369,24 @@ def publish_inline(gh: GitHub, number: int, head_sha: str, findings: list[Findin
             if exc.status != 422:
                 raise
     return posted
+
+
+def drop_doubles(gh: GitHub, threads: list[dict], bot: str) -> list[dict]:
+    """Two reviews that end together each post what they found, before either can see the other's comments. Of two open
+    ones on the same finding the later goes, unless someone has replied to it. Returns the threads that are left."""
+    seen, doubles = set(), []
+    for thread in sorted(threads, key=lambda t: len(t["comments"]) == 1):  # those with a reply first
+        fp = thread_fingerprint(thread, bot)
+        if not fp or not is_open(thread, bot):
+            continue
+        if fp in seen and len(thread["comments"]) == 1:
+            try:
+                gh.delete_review_comment(thread["comments"][0]["id"])
+                doubles.append(thread)
+            except GitHubError:  # the other review has just deleted it, or GitHub won't
+                pass
+        seen.add(fp)
+    return [t for t in threads if not any(t is d for d in doubles)]
 
 
 def _settle_early(gh: GitHub, early: dict[str, dict], chosen: list[Finding], feedback: bool, by_fingerprint: bool = False) -> list[str]:
@@ -553,15 +605,7 @@ def render_summary(summary: Summary, state: State) -> str:
     lines += ["<details><summary>What was reviewed</summary>", ""] + [f"- {plain(d)}" for d in details] + ["", "</details>", ""]
     lines.append("<sub>[Stratum Open](https://github.com/stratum-org/stratum-open): review and triage on a model the maintainers run. Comment `/stratum help` for commands.</sub>")
     body = SUMMARY_MARKER + "\n" + unmarked("\n".join(lines))
-    encoded = state.encode()
-    if len(body) + len(encoded) > COMMENT_LIMIT and state.triage.get("lines"):  # before any finding goes
-        state.triage = {**state.triage, "lines": ""}
-        encoded = state.encode()
-    while len(body) + len(encoded) > COMMENT_LIMIT and state.findings:
-        state.findings, state.cut = state.findings[:MAX_STATE_FINDINGS], True
-        dropped = state.findings.pop()
-        state.lost = dropped.get("source") == "model" and not dropped.get("covered") or state.lost
-        encoded = state.encode()
+    encoded = _fit(body, state)
     return body[: COMMENT_LIMIT - len(encoded) - 1] + "\n" + encoded
 
 
