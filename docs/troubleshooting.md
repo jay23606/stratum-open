@@ -57,7 +57,7 @@ Models sometimes shorten a path, say from `web/util.py` to `util.py`. When a PR 
 
 **The file's diff can't be read.** GitHub leaves out very large diffs, and git treats a file with even one NUL byte as binary. What was found there stays until the diff can be read. The summary names the file.
 
-**Its check didn't read the file this time.** The check crashed, say, or the code no longer parses or builds, so nothing says it's fixed. "What was reviewed" in the summary lists what was kept for this reason. It closes when its line changes, or once the check reads the file and no longer finds it. The checks for unknown and removed names can't read a file whose changes no longer apply to the default branch, so update the PR's branch. They keep a finding too while another file the PR changes, which defines or uses the name, can't be read. If a check keeps failing, hide the finding with `/stratum ignore`, or turn the check off.
+**Its check didn't read the file this time.** The check crashed, say, or the code no longer parses or builds, so nothing says it's fixed. "What was reviewed" in the summary lists what was kept for this reason. It closes when its line changes, or once the check reads the file and no longer finds it. A dependency in such a file is still looked up again. The checks for unknown and removed names can't read a file whose changes no longer apply to the default branch, so update the PR's branch. They keep a finding too while another file the PR changes, which defines or uses the name, can't be read. If a check keeps failing, hide the finding with `/stratum ignore`, or turn the check off.
 
 ## A command does nothing
 

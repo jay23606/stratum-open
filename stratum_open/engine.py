@@ -36,6 +36,7 @@ from stratum_open.review_large import LargeReview, review_files, synthesize
 
 MAX_SNIPPET = 300  # characters of the code a finding is on that are saved with it
 COVERED = "Covered by another finding on the same lines."  # why a finding left out for another is no longer reported
+FIXED = "Fixed: the check no longer finds this."
 # The checks' rules about a file's path alone: when one no longer finds anything, that holds whether or not the file could be read.
 PATH_RULES = ("paths/always-human", "agents/instructions", "heuristic/auth-path", "heuristic/migration", "heuristic/workflow-changed")
 
@@ -123,7 +124,7 @@ def analyze(
     - `weigh(findings) -> (findings, risk_bonus)`, `score(findings, risk_bonus)`,
       `conclusion(findings, score, complete)`: replace the defaults.
     """
-    from stratum_open.checks import run_checks, unreadable
+    from stratum_open.checks import dependencies, run_checks, unreadable
     from stratum_open.checks.tools import listed
 
     policy, profile, profile_why, model_settings = _effective_policy(policy, model)
@@ -192,6 +193,10 @@ def analyze(
             gone[finding.fingerprint] = f"Hidden: this project shows the model's findings from {policy.review.min_severity} severity up."
         else:  # `review.quiet` was turned on since
             gone[finding.fingerprint] = "Hidden: this project's reviews leave out comments like this one, which don't name a defect."
+    again = dependencies.rechecked(files, contents, previous or [], checks) - {f.fingerprint for f in found}
+    for finding in [f for f in carried if f.fingerprint in again]:
+        carried.remove(finding)
+        gone[finding.fingerprint] = FIXED
     # A check's go first: what they took a line from in the last review doesn't take it from them now.
     found = [f for f in carried if f.source == "check"] + found + [f for f in carried if f.source != "check"]
     kept, excluded = settle(found, exclude_fingerprints, exclude_rules, reported(previous or []))

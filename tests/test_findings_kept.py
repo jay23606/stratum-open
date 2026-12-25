@@ -600,6 +600,92 @@ def test_an_unpinned_dependency_with_a_finding_is_asked_about_before_the_pins(mo
     assert "deps/malicious" not in asked(pr, internet)[0] and ("allbad is listed as malicious", FIXED) in pr.threads()
 
 
+def test_a_manifest_with_a_finding_is_read_before_those_past_the_limit():
+    lines = ["[tool.poetry]", 'name = "x"', "[tool.poetry.dependencies]", 'a = "^1"', 'nosuchpkg = "^1"']  # the diff doesn't show the table's name
+    own = f"diff --git a/z/pyproject.toml b/z/pyproject.toml\n--- a/z/pyproject.toml\n+++ b/z/pyproject.toml\n@@ -4 +4,2 @@\n {lines[3]}\n+{lines[4]}\n"
+    pr, internet, read = PR(own), Internet(), []
+    file_text = pr.gh.file_text
+    pr.gh.file_text = lambda path, ref, **how: "\n".join(lines) if read.append(path) or path == "z/pyproject.toml" else file_text(path, ref, **how)
+    assert "deps/missing" in asked(pr, internet)[0]
+    bump = "".join(f"diff --git a/a{n}/requirements.txt b/a{n}/requirements.txt\n--- a/a{n}/requirements.txt\n+++ b/a{n}/requirements.txt\n@@ -1 +1 @@\n-a==1.0\n+a==1.1\n" for n in range(25))
+    new = "".join(new_file(f"b{n}/requirements.txt", f"b{n}") for n in range(25))
+    for others in (bump, new, new + "\n"):  # by the last one, each of the new files has a finding too
+        read.clear()
+        pr.push(others + own, "b.txt")
+        assert "deps/missing" in asked(pr, internet)[0] and "z/pyproject.toml" in read and len(read) == 20
+    internet.missing = set()  # it has been published
+    asked(pr, internet)
+    assert ("nosuchpkg isn't on PyPI", FIXED) in pr.threads()
+
+
+def test_a_manifest_with_a_dependencys_finding_is_read_before_others_and_no_manifest_before_a_workflow():
+    def edited(path, old, new):
+        return f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -2 +2 @@\n-{old}\n+{new}\n"
+
+    # The first 25 get a finding about their path, and those in `new` one about a dependency.
+    protected = "".join(edited(f"a{n}/requirements.txt", "a==1.0", "a==1.1") for n in range(25))
+    new = "".join(edited(f"b{n}/requirements.txt", "a==1.0", f"b{n}==1.0") for n in range(19))
+    pr, read = PR(protected + new, "always_human:\n  paths: ['a*/**']\n"), []
+    pr.gh.file_text = lambda path, ref, **how: read.append(path)
+    for last in ("", edited("z/action.yml", "a: 1", "a: 2")):
+        assert pr.review()[1] == HUMAN
+        read.clear()
+        pr.push(protected + new + last, "b.txt")
+    pr.review()
+    assert len(read) == 20 and set(read) == {"z/action.yml", *(f"b{n}/requirements.txt" for n in range(19))}
+
+
+POETRY = ["[tool.poetry]", 'name = "x"', "[tool.poetry.dependencies]", 'a = "^1"', 'b = "^1"']
+
+
+@pytest.mark.parametrize("path, lines, first, now, listed", [
+    ("pyproject.toml", [*POETRY, 'nosuchpkg = "^1"'], "deps/missing", "deps/new", None),
+    ("pyproject.toml", [*POETRY, 'nosuchpkg = "^1"'], "deps/missing", "deps/malicious", "nosuchpkg is listed as malicious"),
+    ("pyproject.toml", [*POETRY, 'newpkg = "^1"'], "deps/young", "deps/malicious", "newpkg is listed as malicious"),
+    ("pyproject.toml", [*POETRY, 'plain = "^1"'], "deps/new", "deps/malicious", "plain is listed as malicious"),
+    ("pyproject.toml", [*POETRY, 'plain = "1.0"'], "deps/new", "deps/malicious", "plain 1.0 is listed as malicious"),
+    ("pyproject.toml", [*POETRY, 'oldpkg = "1.0"'], "deps/vulnerable", "deps/malicious", "oldpkg 1.0 is listed as malicious"),
+    ("pyproject.toml", ["[tool.poetry.dependencies.oldpkg]", 'python = "^3"', "optional = true", 'version = "1.0"'], "deps/vulnerable", "deps/malicious", "oldpkg 1.0 is listed as malicious"),
+    ("pyproject.toml", ["[tool.poetry]", 'name = "x"', 'version = "1"', 'dependencies.nosuchpkg = "^1"'], "deps/missing", "deps/malicious", "nosuchpkg is listed as malicious"),
+    ("pyproject.toml", ["[project]", 'name = "x"', "dependencies = [", '  "a",', '  "b",', '  "newpkg",'], "deps/young", "deps/malicious", "newpkg is listed as malicious"),
+    ("hatch.toml", ["[envs.default]", "dependencies = [", '  "a",', '  "b",', '  "newpkg",'], "deps/young", "deps/malicious", "newpkg is listed as malicious"),
+])
+def test_a_dependency_with_a_finding_is_looked_up_again_though_its_file_cant_be_read(monkeypatch, path, lines, first, now, listed):
+    last = len(lines)
+    pr = PR(f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -{last - 1} +{last - 1},2 @@\n {lines[-2]}\n+{lines[-1]}\n", OSV_ON)
+    internet = Internet()
+    pr.gh.files[path, "a" * 40] = "\n".join(lines) + "\n"
+    before = asked(pr, internet)
+    assert first in before[0]
+    opened = pr.threads()
+    pr.push(pr.gh.diff, path)  # its text can't be read from here on
+    assert asked(pr, internet) == before and asked(pr, internet, "pypi", "osv") == before and pr.threads() == opened
+    with monkeypatch.context() as broken:
+        broken.setattr(dependencies, "check", boom)
+        assert sorted(asked(pr, internet)[0]) == sorted([*before[0], "checks/error"]) and pr.threads() == opened
+    internet.missing = set()  # it has been published
+    if listed:
+        internet.malware = {name: ["1.0"] for name in ("nosuchpkg", "newpkg", "plain", "oldpkg")}
+    rules, _, conclusion = asked(pr, internet)
+    assert rules == [now] and conclusion == ("failure" if listed else "success")
+    open_now = [title for title, closed in pr.threads() if not closed]
+    assert open_now == [listed or "New dependency: nosuchpkg"]
+    assert all(closed == (FIXED if "isn't on PyPI" in title else COVERED) for title, closed in pr.threads() if closed)
+    assert "Kept from an earlier review" not in pr.gh.issue_comments(7)[-1]["body"]
+
+
+@pytest.mark.parametrize("before, left", [("", ["deps/new"]), ('-plain = "0.9"\n', [])])
+def test_a_new_dependency_is_back_when_a_malware_record_goes_though_its_file_cant_be_read(before, left):
+    path, lines = "pyproject.toml", [*POETRY, 'plain = "1.0"']
+    pr, internet = PR(f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -5,{1 + bool(before)} +5,2 @@\n {lines[4]}\n{before}+{lines[5]}\n", OSV_ON), Internet()
+    pr.gh.files[path, "a" * 40] = "\n".join(lines) + "\n"
+    internet.malware = {"plain": ["1.0"]}
+    assert asked(pr, internet)[0] == ["deps/malicious"]
+    pr.push(pr.gh.diff, path)
+    internet.malware = {}
+    assert asked(pr, internet)[0] == left and ("plain 1.0 is listed as malicious", FIXED) in pr.threads()
+
+
 def test_a_finding_to_repeat_doesnt_take_the_place_of_a_malware_record(monkeypatch):
     monkeypatch.setattr(dependencies, "MAX_VULNERABLE", 1)
     pr, internet = PR(new_file("requirements.txt", "oldpkg==1.0"), OSV_ON), Internet()

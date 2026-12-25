@@ -7,6 +7,13 @@ files, doesn't count. One that came from a registry or a path and now comes
 from git or a URL does, on the line that says so, and so does a Go module that
 a `replace` now takes from another owner's.
 
+Some lines only change a package that something else asks for: npm's and pnpm's
+`overrides`, Yarn's `resolutions`, a pnpm catalog, Cargo's `[patch]` and
+`[replace]`, uv's `constraint-dependencies` and `override-dependencies`. One that
+gives a version adds no dependency, though an exact one is looked up as below.
+One that puts another package in its place (`npm:other@1`) adds that one, and one
+that takes it from git, a URL or, in uv and Cargo, another index does as above.
+
 Packages from a local path or a workspace aren't third-party and aren't
 reported; that includes a `file:` URL, a package `[tool.uv.sources]` takes
 from the workspace or a path in every install (not one with a `marker`, or
@@ -30,11 +37,13 @@ a dependency:
   like `latest`, or `npm:`/`git+`/`github:` and the like) whose key isn't a
   known top-level field. A `devDependencies` entry and a `resolutions` entry
   look the same, so the second can be taken for a dependency.
-- `pyproject.toml`: a quoted requirement with a version, extras or marker,
-  such as `"httpx>=0.27"`. A bare `"httpx"` isn't told apart from a keyword.
+- `pnpm-workspace.yaml`: the same, taken for an entry of `overrides`.
+- `pyproject.toml`, `hatch.toml`, `uv.toml`: a quoted requirement with a version, extras or marker,
+  such as `"httpx>=0.27"`, even one in uv's `constraint-dependencies`. A bare
+  `"httpx"` isn't told apart from a keyword.
   Poetry tables are read only when their header is shown.
 - `Cargo.toml`: `name = "1.2"` or `name = { version = ... }`.
-- `go.mod`: a module path and version.
+- `go.mod`, `go.work`: a module path and version.
 
 With `dependencies.known_vulnerabilities` on, every dependency an added line
 sets to one exact version, new or bumped, is also looked up in the OSV
@@ -64,15 +73,18 @@ name, the ecosystem and the version.
 from __future__ import annotations
 
 import re
+from bisect import bisect_left
 from collections import Counter
-from collections.abc import Iterable, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from functools import partial
 from itertools import pairwise
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import requests
+import yaml
 
 from stratum_open import __version__
 from stratum_open.checks.common import basename, checked_lines, moved_in, view
@@ -141,7 +153,8 @@ def check(
     now = now or datetime.now(timezone.utc)
     findings: list[Finding] = []
     published: list[tuple[Dependency, PackageInfo | None]] = []  # None when the registry didn't answer
-    new = find_new(files, contents)
+    new, pinned = find_new(files, contents), find_pinned(files, contents)
+    _told(files, contents, previous, new, pinned)
     # Those with a finding to repeat come first: past the limit, it would stay for good.
     asked = list(dict.fromkeys((dep.ecosystem, dep.key) for dep in sorted(new, key=lambda dep: not _earlier(previous, dep, (*REGISTRY_RULES, "deps/malicious")))
                                if dep.from_registry and dep.ecosystem in LOOKUP_ECOSYSTEMS))[:MAX_LOOKUPS]
@@ -173,8 +186,61 @@ def check(
                 findings.append(_young(dep, days))
     # registry_lookup is the consent for any lookup, so OSV needs both keys.
     if lookup is not None and policy.dependencies.registry_lookup and policy.dependencies.known_vulnerabilities:
-        findings.extend(_known_vulnerable(files, contents, lookup, published, previous, unanswered))
+        findings.extend(_known_vulnerable(files, pinned, lookup, published, previous, unanswered))
     return findings
+
+
+def rechecked(files: list[FileDiff], contents: dict[str, str] | None, previous: Sequence[dict[str, Any]], findings: Sequence[Finding]) -> set[str]:
+    """The fingerprints of the findings of `previous` that `findings`, this review's, replace in manifests that couldn't be
+    read (see `_told`). Empty when the check crashed."""
+    if any(f.rule == "checks/error" and "dependency" in f.title for f in findings):
+        return set()
+    worse = {(f.path, f.line_start) for f in findings if f.rule == "deps/malicious"}  # what takes an advisory's place says so
+    told = _told(files, contents, previous, [], [])
+    return {fp for fp, (rule, *place) in told.items() if rule != "deps/vulnerable" or tuple(place) not in worse}
+
+
+def _told(files: list[FileDiff], contents: dict[str, str] | None, previous: Sequence[dict[str, Any]],
+          new: list[Dependency], pinned: list[tuple[Dependency, str]]) -> dict[str, tuple[str, str, int]]:
+    """When a manifest's text can't be read, the diff may not show what section a line is in. The last review knew: a
+    package from a registry that it has a finding about, on a line that's still as it was, goes in `new` or `pinned` if
+    it isn't there yet. Returns the rule, the path and the line of each such finding, by its fingerprint."""
+    # Imported here, since the engine imports the checks.
+    from stratum_open.engine import _where_now
+
+    unread = {file.path: file for file in files if file.path not in (contents or {}) and file.status not in ("added", "deleted")}
+    is_new, is_pinned = ({(dep.path, dep.line, normalise(in_code(dep.name), dep.ecosystem)) for dep in found} for found in (new, [dep for dep, _ in pinned]))
+    told: dict[str, tuple[str, str, int]] = {}
+    for data in previous:
+        file, snippet = unread.get(data.get("path", "")), data.get("snippet") or ""
+        kind = manifest_kind(file.path) if file else None
+        if not kind or not str(data.get("rule")).startswith("deps/") or not snippet.strip():
+            continue
+        try:
+            finding = Finding.from_dict(data)
+        except (TypeError, ValueError):  # as in `engine.carry`
+            continue
+        ecosystem, title = _ECOSYSTEM[kind], re.search(r"(`.*?`)(?: (\S+) (?:has|is listed) )?", finding.title)
+        if not title or finding.rule == "deps/new" and f"(from {REGISTRY_NAMES[ecosystem]})" not in finding.detail:
+            continue
+        added = dict(checked_lines(file, contents, scope))
+        located = _where_now(finding, snippet, file)
+        if located is None or located[0] not in added:
+            continue
+        dep, about = Dependency(title[1][1:-1], ecosystem, file.path, located[0]), normalise(title[1], ecosystem)
+        told[finding.fingerprint] = finding.rule, dep.path, dep.line
+        place = dep.path, dep.line, about
+        version = title[2] or _exact_version(kind, _unescaped(added[dep.line], kind))
+        if version and place not in is_pinned:
+            pinned.append((dep, version))
+            is_pinned.add(place)
+        # What is said of one version doesn't tell a new package from a bump. A review shows a record of malware in place of
+        # `deps/new`, so without a removed line that names the package, it's taken for new.
+        if place not in is_new and (not title[2] or finding.rule == "deps/malicious" and not any(
+                normalise(in_code(name), ecosystem) == about for text in file.removed() for name in _loose_names(kind, _unescaped(text, kind)))):
+            new.append(dep)
+            is_new.add(place)
+    return told
 
 
 def _earlier(previous: Sequence[dict[str, Any]], dep: Dependency, rules: tuple[str, ...], version: str | None = None,
@@ -201,12 +267,11 @@ def _earlier(previous: Sequence[dict[str, Any]], dep: Dependency, rules: tuple[s
                     path=dep.path, line_start=dep.line, line_end=dep.line) for data in here or found]
 
 
-def _known_vulnerable(files: list[FileDiff], contents: dict[str, str] | None, lookup: Any, published: list[tuple[Dependency, PackageInfo | None]],
+def _known_vulnerable(files: list[FileDiff], pinned: list[tuple[Dependency, str]], lookup: Any, published: list[tuple[Dependency, PackageInfo | None]],
                       previous: Sequence[dict[str, Any]], unanswered: list[str]) -> list[Finding]:
     ask = getattr(lookup, "advisories", None)  # a lookup written before this check has no such method
     if ask is None:
         return []
-    pinned = find_pinned(files, contents)
     exact = {(dep.path, dep.key) for dep, _ in pinned}
     unpinned = [(dep, info) for dep, info in published if (dep.path, dep.key) not in exact]
     first = sorted(pinned, key=lambda pin: not _earlier(previous, pin[0], OSV_RULES, pin[1]))  # as in `check`
@@ -431,18 +496,20 @@ def _changes_ascii(encoding: str, code: str) -> bool:
 
 _REQUIREMENTS = re.compile(r"(?=(?:.*[-_.])?requirements[-_.])[\w.-]*\.(?:txt|in)")
 _IN_REQUIREMENTS_DIR = re.compile(r"(?:^|/)requirements/[^/]+\.(?:txt|in)$")
-_ECOSYSTEM = {"requirements": "pypi", "pyproject": "pypi", "npm": "npm", "cargo": "crates", "go": "go"}
+_ECOSYSTEM = {"requirements": "pypi", "pyproject": "pypi", "hatch": "pypi", "uv": "pypi", "npm": "npm", "pnpm": "npm", "cargo": "crates", "go": "go"}
 
 
 def manifest_kind(path: str) -> str | None:
     name = basename(path).lower()
     if name == "package.json":
         return "npm"
-    if name == "pyproject.toml":
-        return "pyproject"
+    if name == "pnpm-workspace.yaml":
+        return "pnpm"
+    if name in ("pyproject.toml", "hatch.toml", "uv.toml"):
+        return name.removesuffix(".toml")
     if name == "cargo.toml":
         return "cargo"
-    if name == "go.mod":
+    if name in ("go.mod", "go.work"):
         return "go"
     if _REQUIREMENTS.fullmatch(name) or _IN_REQUIREMENTS_DIR.search(path.lower()):
         return "requirements"
@@ -459,8 +526,10 @@ def scope(path: str) -> frozenset[str]:
 _GO_MAJOR = re.compile(r"[/.]v\d+$")
 
 
-# The sections where a line can take a package from git or a URL. In Cargo.toml `name = { git = ... }` is clear without one.
-_HIDDEN_SECTIONS = {"npm": ['"dependencies": {'], "pyproject": ["[tool.poetry.dependencies]", "[tool.uv.sources]"]}
+# The sections that a line of a dependency can be in when the diff doesn't show which, but for those of Cargo.toml and go.mod,
+# where the line is clear without one.
+_HIDDEN_SECTIONS = {"npm": ['"dependencies": {', '"overrides": {'], "pnpm": ["overrides:"], "hatch": ["dependencies = ["], "uv": ["dependencies = ["],
+                    "pyproject": ["[tool.poetry.dependencies]", "[tool.uv.sources]", "dependencies = ["]}
 
 
 def _old_view(file: FileDiff, contents: dict[str, str] | None) -> list[tuple[int, str]]:
@@ -509,12 +578,12 @@ def find_new(files: list[FileDiff], contents: dict[str, str] | None = None) -> l
     for file, kind in manifests:
         ecosystem = _ECOSYSTEM[kind]
         added = {number for number, _ in checked_lines(file, contents, scope)}
-        entries = _SCANNERS[kind]([(number, _unescaped(text, kind)) for number, text in view(file, contents)])
-        elsewhere = {normalise(name, ecosystem) for number, name, source, *_ in entries if number not in added and source not in ("origin", "url")}
+        entries = _entries(file, kind, contents, added)
+        elsewhere = {normalise(name, ecosystem) for number, name, source, *_ in entries if number not in added and source not in ("origin", "url", "version")}
         seen: set[tuple[str, bool]] = set()
         for number, name, source, *_ in entries:
             key = normalise(name, ecosystem)
-            if number not in added or source == "local" or (source != "url" and (key, source == "registry") in seen):
+            if number not in added or source in ("local", "version") or (source != "url" and (key, source == "registry") in seen):
                 continue
             module = _GO_MAJOR.sub("", key) if kind == "go" else key
             moved = (source == "origin" or key in removed[ecosystem] or key in elsewhere or (key, True) in seen
@@ -536,7 +605,8 @@ def find_new(files: list[FileDiff], contents: dict[str, str] | None = None) -> l
 # apart from the package's own and takes it from git or a URL, in some installs
 # or in all, comes after it with "origin" as the source. "url" is a line that is
 # only a URL: the name read from it may not be the package's, so two of one name
-# can be two packages.
+# can be two packages. "version" is one that says which version of a package to
+# install where something else asks for it, as an override does.
 Entry = tuple[int, str, str, int, str]
 # One alternative per quote, with the backslash kept out of the plain-character class, so a
 # backslash is consumed one way only: the ambiguous form backtracks exponentially on long lines.
@@ -713,14 +783,14 @@ def _key_end(text: str, start: int, depth: int) -> int:
     return len(text)
 
 
-def _toml_lines(lines: list[tuple[int, str]], inline: re.Pattern):
+def _toml_lines(lines: list[tuple[int, str]], inline: re.Pattern, root: str = ""):
     """Walk TOML lines as (number, text, table, array_key, key, value):
     `table` is None when a gap hides the header, `array_key` names the
     multi-line array, inline table or string the line sits in (`_HIDDEN` when
     that's hidden too), and key/value are set on `key = value` lines. After an
     inline table that `inline` matches, each key in it comes as if it had a
-    line of its own under a header."""
-    table: str | None = ""
+    line of its own under a header. The file's tables are all in `root`, if given."""
+    table: str | None = root
     array: str | None = None
     depth, quote = 0, ""
     around: list[str | None] = []  # the table outside each inline one being read
@@ -742,7 +812,7 @@ def _toml_lines(lines: list[tuple[int, str]], inline: re.Pattern):
                 if (array == _HIDDEN and "]" in _bare(text)) or (array != _HIDDEN and depth <= 0 and not quote):
                     array, depth = None, 0
             elif header := _TABLE.match(text):
-                table = _dotted(header.group(1))
+                table = f"{root}.{_dotted(header.group(1))}" if root else _dotted(header.group(1))
                 yield number, text, table, None, None, None
             elif key_line := _TOML_KEY.match(text):
                 key = _dotted(key_line.group("key"))
@@ -773,21 +843,24 @@ _DEPS_KEY = re.compile(
     r"|hatch\.(?:env\.requires|(?:envs\.[^.]++\.(?:extra-)?|build\.(?:targets\.[^.]++\.)?(?:hooks\.[^.]++\.)?)dependencies)))(?:\.|$)"
 )
 _HIDDEN_DEPS_KEY = re.compile(r"(?:dev-|extra-)?dependencies|requires|optional-dependencies\.[^.]+")
+# These install nothing: uv takes the version they give, or the URL, for a package that something else asks for.
+_UV_VERSIONS = re.compile(r"(?:tool\.uv\.)?(?:(?:build-)?constraint|override)-dependencies")
 # The package's name can have dots: `"ruamel.yaml"`.
 _POETRY_PACKAGE = re.compile(r"tool\.poetry\.(?:dependencies|dev-dependencies|requires-plugins|group\.[^.]+\.dependencies)\.(.+)")
-_REMOTE_KEY = re.compile(r"(?:^|[,{])\s*(?:git|url)\s*=")
+_REMOTE_KEY = re.compile(r"(?:^|[,{])\s*(?:git|url|index)\s*=")
+_PYPI_INDEX = re.compile(r"""\bindex["']?\s*=\s*["']pypi["']""", re.IGNORECASE)  # what uv's documentation calls the default one
 
 
-def _scan_pyproject(lines: list[tuple[int, str]]) -> list[Entry]:
+def _scan_pyproject(lines: list[tuple[int, str]], root: str = "") -> list[Entry]:
     entries = []
-    build: set[int] = set()  # indexes in entries of `[build-system] requires` items
+    under: dict[int, str] = {}  # index in entries of each item of a list, and the list's key ("" when it's hidden)
     uv: dict[str, list[tuple[int, str]]] = {}  # each package in [tool.uv.sources], which may come after the dependency, and its lines there
     project: str | None = None
     poetry: dict[int, list[tuple[int, str]]] = {}  # index in entries of each Poetry package, and its lines: where it comes from may be on a later one
     own: list[tuple[int, str]] | None = None  # those of the package being read
     subtable = False  # whether the table being read is one Poetry package's, worked out once, as its name can be very long
     path, lists = "", False  # the last key after its table's name, and whether its value lists dependencies
-    for number, text, table, array, key, value in _toml_lines(lines, _PYPROJECT_INLINE):
+    for number, text, table, array, key, value in _toml_lines(lines, _PYPROJECT_INLINE, root):
         if array is not None:
             if own is not None and table is not None:
                 own.append((number, text))
@@ -796,8 +869,7 @@ def _scan_pyproject(lines: list[tuple[int, str]]) -> list[Entry]:
             hidden = array == _HIDDEN
             if hidden or lists:
                 found = _strings_as_requirements(number, text, strict=hidden)
-                if not hidden and path in ("build-system.requires", "requires"):
-                    build.update(range(len(entries), len(entries) + len(found)))
+                under.update(dict.fromkeys(range(len(entries), len(entries) + len(found)), "" if hidden else path))
                 entries.extend(found)
             continue
         if key is None:
@@ -812,13 +884,12 @@ def _scan_pyproject(lines: list[tuple[int, str]]) -> list[Entry]:
         if not subtable:
             own = None
         if table is None:  # `{` can be setuptools' `dependencies = {file = ["requirements.txt"]}`
-            lists = value.lstrip().startswith("[") and _HIDDEN_DEPS_KEY.fullmatch(key) is not None
+            lists = value.lstrip().startswith("[") and (_HIDDEN_DEPS_KEY.fullmatch(key) or _UV_VERSIONS.fullmatch(key)) is not None
         else:
-            lists = value.lstrip().startswith(("[", "{")) and _DEPS_KEY.match(path) is not None
+            lists = value.lstrip().startswith(("[", "{")) and (_DEPS_KEY.match(path) or _UV_VERSIONS.fullmatch(path)) is not None
         if lists:
             found = _strings_as_requirements(number, value, strict=False)
-            if path in ("build-system.requires", "requires"):
-                build.update(range(len(entries), len(entries) + len(found)))
+            under.update(dict.fromkeys(range(len(entries), len(entries) + len(found)), path))
             entries.extend(found)
         elif table and subtable:
             if own is not None:
@@ -836,11 +907,11 @@ def _scan_pyproject(lines: list[tuple[int, str]]) -> list[Entry]:
             if "." not in field:
                 # `name.path = ...`, or `path = ...` in [tool.uv.sources.name], is a key of the package's inline table.
                 own = uv.setdefault(normalise(name.replace(_DOT, "."), "pypi"), [(number, "{")] if field else [])
-                own.append((number, f"{field} =" if field else value))
+                own.append((number, f"{field} = " + (value if value.startswith(("'", '"')) else "") if field else value))
     origins = [
         (number, name, "origin", number, "")
         for name, own in [*((entries[index][1], own) for index, own in poetry.items()), *uv.items()]
-        for number, text in own if _REMOTE_KEY.search(_bare(text))
+        for number, text in own if _REMOTE_KEY.search(_bare(_PYPI_INDEX.sub("", text)))
     ]
     for index, own in poetry.items():
         number, name, _, *version = entries[index]
@@ -852,16 +923,18 @@ def _scan_pyproject(lines: list[tuple[int, str]]) -> list[Entry]:
     # exception to that: they're installed from the index, even the project's
     # own name, into an isolated build environment.
     # A source for an `extra` or a `group` has to be of one that lists the package. Only another list can leave it to the registry.
-    listed = Counter(normalise(name, "pypi") for _, name, *_ in entries)
+    versions = {index for index, path in under.items() if _UV_VERSIONS.fullmatch(path)}
+    listed = Counter(normalise(name, "pypi") for index, (_, name, *_) in enumerate(entries) if index not in versions)
     sources = {name: _inline_source(own, "marker|extra|group" if listed[name] > 1 else "marker") for name, own in uv.items()}
     for index, (number, name, source, *version) in enumerate(entries):
         key = normalise(name, "pypi")
-        if source != "registry":
-            continue
-        if key in sources:
-            entries[index] = (number, name, sources[key], *version)
-        elif key == project and index not in build:
-            entries[index] = (number, name, "local", *version)
+        if source == "registry" and key in sources:
+            source = sources[key]
+        elif source == "registry" and key == project and under.get(index) not in ("build-system.requires", "requires"):
+            source = "local"
+        if index in versions:
+            source = {"registry": "version", "remote": "origin"}.get(source, source)
+        entries[index] = (number, name, source, *version)
     return entries + origins
 
 
@@ -911,8 +984,10 @@ def _inline_version(value: str) -> str | None:
     return None
 
 
-# Cargo still reads `dev_dependencies`, except in the 2024 edition.
-_CARGO_PACKAGE = re.compile(r"(?:target\.[^.]++\.|workspace\.)?(?:(?:dev|build)[-_])?dependencies\.[^.]++")
+# Cargo still reads `dev_dependencies`, except in the 2024 edition. `[patch]` and `[replace]` change where a crate that
+# something else asks for comes from. A key of `[replace]` can also have a version and a URL: `"https://host/index#serde:1.0.0"`.
+_CARGO_PACKAGE = re.compile(r"(?:(?:target\.[^.]++\.|workspace\.)?(?:(?:dev|build)[-_])?dependencies|patch\.[^.]++|replace)\.[^.]++")
+_CARGO_REPLACED = re.compile(r"(?:.*[/#])?([A-Za-z_][^/#:@]*)(?:[#:@].*)?")
 _CARGO_FIELDS = {
     "name", "version", "edition", "rust-version", "authors", "description", "license", "license-file",
     "repository", "homepage", "documentation", "readme", "keywords", "categories", "publish", "build",
@@ -924,9 +999,14 @@ _CARGO_VERSION = re.compile(r"""^\s*(?P<q>["'])(?:[\^~=]|[<>]=?)?\s*(?:\d+(?:\.\
 
 
 def _scan_cargo(lines: list[tuple[int, str]]) -> list[Entry]:
+    def crate(package: str) -> str:
+        name = package.rpartition(".")[2].replace(_DOT, ".")
+        return replaced[1] if (replaced := _CARGO_REPLACED.fullmatch(name)) else name
+
     entries: list[Entry] = []
     packages: dict[str, int] = {}  # index in entries of each package, by its key with the tables it's in
     gits: dict[int, int] = {}  # the same index of each one with a `git`, and the line that gives it
+    swaps: set[int] = set()  # and of those in `[patch]` and `[replace]`
     for number, text, table, array, key, value in _toml_lines(lines, _CARGO_INLINE):
         if array is not None or (key is None and not _TABLE.match(text)):
             continue
@@ -941,25 +1021,32 @@ def _scan_cargo(lines: list[tuple[int, str]]) -> list[Entry]:
                 continue
         if not field or package not in packages:
             packages[package] = len(entries)
-            entries.append((number, package.rpartition(".")[2].replace(_DOT, "."), "registry", number, "" if field else text))
+            if package.startswith(("patch.", "replace.")):
+                swaps.add(len(entries))
+            entries.append((number, crate(package), "registry", number, "" if field else text))
         line, name, source, *version = entries[packages[package]]
-        if field in ("version", "git") and not version[1] and name == package.rpartition(".")[2].replace(_DOT, "."):
+        if field in ("version", "git") and not version[1] and name == crate(package):
             line = number  # a line like `serde.features = []` can be new above the version of a crate that isn't
         if field == "package" and (quoted := _STRING.match(value)):
             line, name = number, _quoted(quoted) or value  # one that starts on the next line is still another package
         elif field in ("path", "workspace"):
             source = "local"
-        elif field == "git" and source != "local":
+        elif (field == "git" or field in ("registry", "registry-index") and packages[package] in swaps) and source != "local":
             source, gits[packages[package]] = "remote", number
         elif field == "version":
             version = [number, text]
         entries[packages[package]] = (line, name, source, *version)
-    return entries + [(number, entries[index][1], "origin", number, "") for index, number in gits.items() if entries[index][2] == "remote"]
+    return [entry for index, entry in enumerate(entries) if entry[2] != "remote" or index not in swaps] + [
+        (number, entries[index][1], "origin", number, "") for index, number in gits.items() if entries[index][2] == "remote"]
 
 
 # package.json
 _JSON_TOKEN = re.compile(r'(?<!\\)"((?:\\.|[^"\\])*)"|[{}\[\]:,]')  # (?<!\\) as in _STRING
-_NPM_SECTIONS = {"dependencies", "devDependencies", "peerDependencies", "optionalDependencies"}
+_NPM_SECTIONS = (["dependencies"], ["devDependencies"], ["peerDependencies"], ["optionalDependencies"], ["pnpm", "configDependencies"])
+# These install nothing: they give the version, or another package, for one that something else asks for.
+_NPM_OVERRIDES = (["resolutions"], ["pnpm", "overrides"], ["pnpm", "catalog"])
+# What one of them is about: the last package of npm's `name@range`, pnpm's `parent@range>name@range` or Yarn's `**/parent/name`.
+_NPM_SELECTED = re.compile(r"(?:^|(?<=[^ |@])>|/)((?:@[^/@>]++/)?[^/@>]++)(?:@(?:[^/>]|(?<=[ |@])>)*+)?$")
 _NPM_NAME = re.compile(r"(?:@[a-z0-9][\w.-]*/)?[a-z0-9][\w.-]*")
 _NPM_SPEC = re.compile(
     r"^(?:(?:[\^~]|[<>]=?|=)?\s*v?\d+(?:\.(?:\d+|[xX*]))*(?:[-+][\w.-]+)?(?:\s.*)?|[*xX]|latest|next|beta|alpha|canary|rc"
@@ -995,27 +1082,115 @@ def _scan_package_json(lines: list[tuple[int, str]]) -> list[Entry]:
                 stack = stack or [_HIDDEN]  # closed past what's shown
             elif mark != "," and key is None:
                 string = token[1], number
-            elif mark != "," and stack and (
-                (stack[-1] in _NPM_SECTIONS and len(stack) == 2)
-                or (stack[-1] == _HIDDEN and key[0] not in _NPM_FIELDS and _NPM_NAME.fullmatch(key[0]) and _NPM_SPEC.match(token[1]))
-            ):
-                name, source = _npm_entry(key[0], token[1])
-                # An alias names the package in its value, which can be on a line of its own.
-                entries.append((key[1] if name == key[0] else number, name, source, number, token[1]))
-                if source == "remote":
-                    entries.append((number, name, "origin", number, ""))
+            elif mark != "," and stack:
+                entries.extend(_npm_entries(stack, key, (token[1], number)))
             key = None
     return entries
 
 
-# As npm reads them: a scheme in any case, `owner/repo`, or `git@github.com:owner/repo`. Yarn's `patch:name@npm:1.0.0` isn't one.
+def _npm_entries(stack: list[str], key: tuple[str, int], value: tuple[str, int]) -> list[Entry]:
+    """What `"key": "value"` says of a package, when the objects around it have the keys in `stack`."""
+    within = stack[1:4]
+    hidden = stack[-1] == _HIDDEN and key[0] not in _NPM_FIELDS and _NPM_SPEC.match(value[0])
+    # A list of objects under `overrides` is ESLint's or another tool's.
+    overrides = within[:1] == ["overrides"] and within[1:2] != [""] or len(stack) < 5 and (within in _NPM_OVERRIDES or within[:2] == ["pnpm", "catalogs"])
+    if overrides or hidden and not _NPM_NAME.fullmatch(key[0]):
+        # In npm's, "." stands for the package whose object it's in.
+        selected = _NPM_SELECTED.search(stack[-1] if key[0] == "." else key[0])
+        if not selected:
+            return []
+        name, source = _npm_entry(selected[1], value[0], yarn=within == ["resolutions"])
+        if source == "remote":
+            return [(value[1], name, "origin", value[1], "")]
+        return [(value[1], name, "version" if source == "registry" and name == selected[1] else source, *value[::-1])]
+    if not hidden and (within not in _NPM_SECTIONS or len(stack) > 3):
+        return []
+    name, source = _npm_entry(key[0], value[0])
+    # An alias names the package in its value, which can be on a line of its own.
+    entries = [(key[1] if name == key[0] else value[1], name, source, *value[::-1])]
+    return entries + [(value[1], name, "origin", value[1], "")] if source == "remote" else entries
+
+
+_PNPM_SECTIONS = {"overrides", "catalog", "catalogs", "configDependencies"}
+_PNPM_PAIR = re.compile(r"""(?<![^\s"'{,])([^\s"'{,]+)["']?\s*:\s*(?:[&!][^\s"'{},]*\s+)*["']?([^"'{},]+)""")
+
+
+class _Flat(yaml.SafeLoader):
+    """PyYAML takes minutes for a megabyte of brackets inside each other. A workspace has two levels of them at most."""
+
+    def fetch_flow_collection_start(self, token: type) -> None:
+        if self.flow_level > 20:
+            raise yaml.YAMLError("nested too deeply")
+        super().fetch_flow_collection_start(token)
+
+
+def _scan_pnpm_workspace(lines: list[tuple[int, str]], added: Collection[int] = ()) -> list[Entry]:
+    """pnpm-workspace.yaml has at its top what package.json has in `pnpm`. A value can take several lines, or be an alias
+    (`*x`) of what stands elsewhere: its entry is on the first of those lines that is in `added`."""
+    entries: list[Entry] = []
+    ordered = sorted(added)
+
+    def read(part: list[tuple[int, str]]) -> bool:
+        try:
+            root = yaml.compose("\n".join(text for _, text in part), _Flat)
+        except (yaml.YAMLError, RecursionError):
+            return False
+        todo, done = [(root, ["", "pnpm"], 0)], set()
+        for node, stack, alias in todo:
+            if not isinstance(node, yaml.CollectionNode) or (id(node), *stack[2:3]) in done:
+                continue
+            done.add((id(node), *stack[2:3]))
+            # `<<` takes what a mapping has, or each of a list of them.
+            for key, value in node.value if isinstance(node, yaml.MappingNode) else [(node, item) for item in node.value]:
+                if key is not node and not isinstance(key, yaml.ScalarNode):
+                    continue
+                line, merged = part[key.start_mark.line][0], key is node or key.value == "<<"
+                start, end = value.start_mark, value.end_mark
+                via = alias or (line if line in added and start.index < key.start_mark.index else 0)
+                if merged or stack[2:] == ["catalogs"] or len(stack) == 2 and key.value in _PNPM_SECTIONS:
+                    todo.append((value, stack if merged else [*stack, key.value], via))
+                elif len(stack) > 2:
+                    # Thousands of entries can share one long text through its alias, and a real one is short.
+                    name, spec = key.value[-1000:], value.value[:1000] if isinstance(value, yaml.ScalarNode) else ""
+                    first, last = part[start.line][0], part[end.line - (end.line > start.line and not end.column)][0]
+                    changed = [number for number in ordered[bisect_left(ordered, first):][:1] if number <= last]
+                    number = next((number for number in [*changed, line, via] if number in added), first)
+                    entries.extend(_npm_entries(stack, (name, number), (spec, number)))
+        return True
+
+    parts: list[tuple[list[tuple[int, str]], bool]] = []  # and whether each is the rest of a section that starts above the diff
+    for number, text in lines:
+        gap = not parts or number > parts[-1][0][-1][0] + 1
+        if gap or parts[-1][1] and text[:1].strip(" \t#"):
+            parts.append(([], gap and number > 1 and not text[:1].strip(" \t#")))
+        # Of what isn't in this set, PyYAML ends a line at some, which pnpm doesn't, and refuses the rest, even in a comment.
+        parts[-1][0].extend((number, row) for row in re.sub("[^\r -~\xa0-\u2027\u202a-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]", " ", text).split("\r"))
+    for part, hidden in parts:
+        if hidden or not read(part):
+            for number, text in part:
+                for name, spec in _PNPM_PAIR.findall(re.sub(r"(?:^|\s)#.*", "", text)):
+                    if _NPM_SPEC.match(spec):
+                        entries.extend(_npm_entries(["", "pnpm", "overrides"], (name, number), (spec.strip(), number)))
+    return entries
+
+
+# As npm reads them: a scheme in any case, `owner/repo`, or `git@github.com:owner/repo`.
 _NPM_REMOTE = re.compile(
-    r"\s*(?:(?:git|git\+[a-z]+|github|gitlab|bitbucket|gist|sourcehut|ssh|https?|jsr):|[^\s/#@:]+/[^\s/#@:]+(?:#.*)?$|(?!patch:)[^\s@]+@[\w.-]+[:/])", re.IGNORECASE
+    r"\s*(?:(?:git|git\+[a-z]+|github|gitlab|bitbucket|gist|sourcehut|ssh|https?|jsr):|[^\s/#@:]+/[^\s/#@:]+(?:#.*)?$|[^\s@]+@[\w.-]+[:/])", re.IGNORECASE
 )
 
 
-def _npm_entry(key: str, spec: str) -> tuple[str, str]:
-    if spec[:4].lower() == "npm:":  # an alias: "lodash4": "npm:lodash@^4"
+# After Yarn's `npm:`, a range of the same package, or a version of it. To npm `npm:1.0.0` is the package called `1.0.0`.
+_NPM_RANGE = re.compile(r"[\^~<>=*]")
+_YARN_VERSION = re.compile(r"v?\d+(?:\.(?:\d+|[xX*])){0,2}(?:\s.*)?$|v?\d+\.\d+\.\d+[-+]")
+# Yarn's `patch:name@npm%3A1.0.0#a.patch` is what comes after the `@`, with changes to it.
+_NPM_PATCH = re.compile(r"patch:(@?[^@]+)@([^#]*)")
+
+
+def _npm_entry(key: str, spec: str, yarn: bool = False) -> tuple[str, str]:
+    if patched := _NPM_PATCH.match(spec):
+        key, spec, yarn = patched[1], unquote(patched[2]), True
+    if spec[:4].lower() == "npm:" and not (_NPM_RANGE.match(spec, 4) or yarn and _YARN_VERSION.match(spec, 4)):  # an alias: "lodash4": "npm:lodash@^4"
         target = spec[4:]
         return (target.rsplit("@", 1)[0] if "@" in target.lstrip("@") else target), "registry"
     # npm reads a spec that starts with a dot, `~/` or `/` as a path.
@@ -1065,10 +1240,18 @@ def _scan_go_mod(lines: list[tuple[int, str]]) -> list[Entry]:
 _SCANNERS = {
     "requirements": _scan_requirements,
     "pyproject": _scan_pyproject,
+    "hatch": partial(_scan_pyproject, root="tool.hatch"),
+    "uv": partial(_scan_pyproject, root="tool.uv"),
     "npm": _scan_package_json,
+    "pnpm": _scan_pnpm_workspace,
     "cargo": _scan_cargo,
     "go": _scan_go_mod,
 }
+
+
+def _entries(file: FileDiff, kind: str, contents: dict[str, str] | None, added: Collection[int]) -> list[Entry]:
+    lines = [(number, _unescaped(text, kind)) for number, text in view(file, contents)]
+    return _scan_pnpm_workspace(lines, added) if kind == "pnpm" else _SCANNERS[kind](lines)
 
 
 def _loose_names(kind: str, text: str) -> list[str]:
@@ -1079,6 +1262,8 @@ def _loose_names(kind: str, text: str) -> list[str]:
         return [name for _, name, source, *_ in _scan_requirements([(1, text)]) if source != "url"]
     if kind == "npm":
         return re.findall(r'(?<!\\)"((?:\\.|[^"\\])*)"\s*:', text) + re.findall(r'"(?i:npm):(@?[^@"]+)', text)
+    if kind == "pnpm":
+        return re.findall(r"""(?<![^\s"'{,])([^\s"'{,]+)["']?\s*:(?!\S)""", text) + re.findall(r"""(?i:npm):(@?[^\s@"']+)""", text)
     if kind == "go":
         match = _GO_REQUIRE.match(text) or _GO_ENTRY.match(text)
         return [match.group("path")] if match else []
@@ -1111,11 +1296,10 @@ def find_pinned(files: list[FileDiff], contents: dict[str, str] | None = None) -
         if not kind or file.binary:
             continue
         ecosystem = _ECOSYSTEM[kind]
-        lines = [(number, _unescaped(text, kind)) for number, text in view(file, contents)]
         added = {number for number, _ in checked_lines(file, contents, scope)}
         seen: set[tuple[str, str]] = set()
-        for _, name, source, number, text in _SCANNERS[kind](lines):
-            if number not in added or source != "registry":
+        for _, name, source, number, text in _entries(file, kind, contents, added):
+            if number not in added or source not in ("registry", "version"):
                 continue
             version = _exact_version(kind, text)
             if version and (normalise(name, ecosystem), version) not in seen:
@@ -1178,14 +1362,14 @@ def _exact_version(kind: str, text: str) -> str | None:
     when it gives a range, a tag or nothing."""
     ecosystem = _ECOSYSTEM[kind]
     version: str | None = None
-    if kind in ("requirements", "pyproject"):
+    if ecosystem == "pypi":
         version = _pinned(text)
-        if version is None and kind == "pyproject" and (spec := _toml_version(text)):
+        if version is None and kind != "requirements" and (spec := _toml_version(text)):
             version = re.sub(r"^==?\s*", "", spec)  # a Poetry entry, where a bare version means exactly that version
-    elif kind == "npm":
+    elif ecosystem == "npm":
         if text[:4].lower() == "npm:":  # an alias: the version is after the target's name
-            text = text[4:].rpartition("@")[2] if "@" in text[4:].lstrip("@") else ""
-        version = re.sub(r"^=?\s*v?", "", text)
+            text = text[4:].rpartition("@")[2]
+        version = re.sub(r"^=?\s*v?|\+\S*$", "", text)  # pnpm's `configDependencies` have a hash after a `+`
     elif kind == "cargo":
         spec = _toml_version(text)
         version = spec[1:].strip() if spec and spec.startswith("=") else None  # a bare "1.2.3" is ^1.2.3
