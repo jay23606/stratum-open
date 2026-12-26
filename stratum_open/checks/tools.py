@@ -248,12 +248,17 @@ def first_added(added: dict[int, str], line: int, end: int) -> int | None:
 
 
 def first_line(text: str) -> str:
-    """The first line of a tool's error output worth showing, cut short."""
-    for line in text.splitlines():
-        line = line.strip()
-        if line and not line.startswith("#"):
-            return line[:200]
-    return ""
+    """The first line of a tool's error output worth showing, cut short. A line
+    that ends in a colon is a heading, so the line after it, which says what's
+    wrong, goes on the end of it."""
+    lines = [line.strip() for line in text.splitlines()]
+    lines = [line for line in lines if line and not line.startswith("#")]
+    if not lines:
+        return ""
+    first = lines[0]
+    if first.endswith(":") and len(lines) > 1:
+        first = f"{first} {lines[1]}"
+    return first[:200]
 
 
 def listed(paths: list[str]) -> str:
