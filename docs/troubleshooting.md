@@ -35,6 +35,8 @@ The review was incomplete: a model call failed or was cut off, a finding could b
 
 **Most calls fail.** Stratum couldn't reach the server, or the server doesn't have that model. Check the endpoint and the model's name. For a server on a private network, the runner has to be on that network too.
 
+**"took longer than … to answer."** Stratum reached the server, but the model was still working when the time limit ran out. This is common for a large model on a CPU. Use a smaller model, or see [the faster settings](models.md#a-faster-review).
+
 **Answers are cut off, or aren't what Stratum asked for.** This is common with models that think first, because the thinking uses up the room for the answer. Set `review.reasoning: low` or `off`.
 
 **"Stopped sending … to the model on this commit."** The model gave no usable answer for that file twice, so Stratum stopped trying. Push a commit or comment `/stratum review` to try again.
